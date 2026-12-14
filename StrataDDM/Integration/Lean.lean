@@ -8,6 +8,7 @@ module
 public import StrataDDM.Integration.Lean.Gen
 public import StrataDDM.Integration.Lean.HashCommands
 public import StrataDDM.Integration.Lean.GenTrace
+public import StrataDDM.Integration.Lean.GenOptions
 
 /-!
 Umbrella module that re-exports all imports needed to work with

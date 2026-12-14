@@ -109,3 +109,41 @@ check a : F Int;
 -/
 #guard_msgs in
 #eval IO.println testDeclareTypePgm
+
+-- An alias's parameters take the type arguments in the order written.
+def testAliasArgOrderPgm :=
+#strata
+program TestDeclareType;
+type Int;
+type_fn Bool;
+type_fn Pair (a : Type, b : Type);
+type_alias Swap (a : Type, b : Type) = Pair b a;
+var p : Pair Bool Int;
+check p : Swap Int Bool;
+#end
+
+/--
+info: program TestDeclareType;
+type Int;
+type_fn Bool;
+type_fn Pair(a:Type, b:Type);
+type_alias Swap(a:Type, b:Type)=Pair b a;
+var p : Pair Bool Int;
+check p : Swap Int Bool;
+-/
+#guard_msgs in
+#eval IO.println testAliasArgOrderPgm
+
+/--
+error: Expression has type Pair Bool Int when Swap Bool Int expected.
+-/
+#guard_msgs in
+example := #strata
+program TestDeclareType;
+type Int;
+type_fn Bool;
+type_fn Pair (a : Type, b : Type);
+type_alias Swap (a : Type, b : Type) = Pair b a;
+var p : Pair Bool Int;
+check p : Swap Bool Int;
+#end

@@ -44,6 +44,12 @@ inductive FunctionIterScope where
   | fieldProjection
   deriving BEq, Repr, DecidableEq, Inhabited
 
+instance : ToString FunctionIterScope where
+  toString
+  | .perConstructor => "perConstructor"
+  | .perField => "perField"
+  | .fieldProjection => "fieldProjection"
+
 /--
 Type reference in a function specification, used to specify parameter and
  return types in function templates.
@@ -121,14 +127,9 @@ def validateNamePattern (pattern : Array NamePatternPart) (scope : FunctionIterS
       some "Placeholder 'field' is not available in perConstructor scope"
     else
       none
-  | .perField =>
+  | .perField | .fieldProjection =>
     if pattern.any (· == .constructor) then
-      some "Placeholder 'constructor' is not available in perField scope"
-    else
-      none
-  | .fieldProjection =>
-    if pattern.any (· == .constructor) then
-      some "Placeholder 'constructor' is not available in fieldProjection scope"
+      some s!"Placeholder 'constructor' is not available in {scope} scope"
     else
       none
 

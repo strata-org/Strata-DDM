@@ -209,6 +209,12 @@ structure DeclState where
   metadataDeclMap : MetadataDeclMap := {}
   -- Dynamic parser categories
   parserMap : PrattParsingTableMap := {}
+  /-- The argument slots of each category, over the parsers in `parserMap`, where a slot
+  that is not fixed (see `DeclParser.slotCategories`) counts twice. -/
+  slotCounts : Std.HashMap QualifiedIdent Nat := {}
+  /-- The categories whose count in `slotCounts` is two or more, by name
+  (`Dialect.Category`): the parser memoizes only these. -/
+  memoCategories : Std.HashSet Lean.Name := {}
   -- Token table for parsing
   tokenTable : Lean.Parser.TokenTable := {}
   -- Operations at the global level
@@ -221,8 +227,19 @@ deriving Inhabited
 
 namespace DeclState
 
+/-- Counts the argument slots of the parsers `dps`, a slot that is not fixed twice, and adds
+to `memoCategories` each category whose count reaches two. -/
+private def addSlots (s : DeclState) (dps : Array DeclParser) : DeclState :=
+  let (counts, memo) := dps.foldl (init := (s.slotCounts, s.memoCategories)) fun acc dp =>
+    dp.slotCategories.foldl (init := acc) fun (counts, memo) (cat, fixed) =>
+      let k := counts.getD cat 0
+      let n := k + if fixed then 1 else 2
+      (counts.insert cat n, if k < 2 && 2 ≤ n then memo.insert (Parser.memoName cat) else memo)
+  { s with slotCounts := counts, memoCategories := memo }
+
 def addParserToCat! (s : DeclState) (dp : DeclParser) : DeclState :=
   assert! dp.category ∈ s.parserMap
+  let s := s.addSlots #[dp]
   { s with
       tokenTable := Parser.TokenTable.addParser s.tokenTable dp.parser
       parserMap := s.parserMap.addParserToCat! dp
@@ -238,6 +255,7 @@ part of environment.  This is used for dialect definitions.
 def openParserDialect! (s : DeclState) (loader : LoadedDialects) (dialect : Dialect) : DeclState :=
   let name := dialect.name
   let parsers := loader.dialectParsers.getD name #[]
+  let s := s.addSlots parsers
   { s with
     metadataDeclMap := s.metadataDeclMap.addDialect dialect
     parserMap := s.parserMap.addDialect! dialect parsers

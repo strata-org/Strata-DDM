@@ -37,6 +37,10 @@ about the memo table itself.
   level.
 * `hInList n`: `n` nested ambiguous ops inside one list element, `[h h … h a]`; the
   alternatives share the memo entries made inside the element.
+* `hw n`: `n` nested ambiguous ops, `h w (h w (a))`, each over a category with one
+  argument slot (`W`). The parser does not memoize a category read from one fixed slot
+  (`DeclState.memoCategories`), such as `W`; the allocations still grow
+  linearly, because `E`, which both alternatives parse, is memoized.
 * `neg n`: `n` nested prefix ops (`- - - a`), a spine of depth `n`; `plus n` is a
   left-associative chain (`a + a + a`), a spine down the first children.
   The elaborator asks for the source range of every op node; the parser stamps each op
@@ -96,6 +100,12 @@ op v2 (x : E) : E => "v " x;
 category Suf;
 op suf (x : E) : Suf => "::" x;
 op g (x : E, s : Option Suf) : E => "g " x s;
+
+// A category with one argument slot, which the parser does not memoize, between the
+// levels of an ambiguity: `h w (h w (a))`.
+category W;
+op wrap (x : E) : W => "(" x ")";
+op w (x : W) : E => "w " x;
 
 op eval (e : E) : Command => "eval " e ";";
 
@@ -485,11 +495,17 @@ def kPair (n : Nat) : String :=
 def hInList (n : Nat) : String :=
   "program ParseGrowth;\neval [" ++ String.join (List.replicate n "h ") ++ "a];\n"
 
-/-- The families of ambiguous ops with list arguments. -/
+/-- `h w (h w ( … a … ))`: `n` ambiguous ops, each over a category that is not memoized. -/
+def hw (n : Nat) : String :=
+  "program ParseGrowth;\neval " ++ String.join (List.replicate n "h w (") ++ "a"
+    ++ String.join (List.replicate n ")") ++ ";\n"
+
+/-- The families of ambiguous ops with list arguments, and `hw`. -/
 def listFamilies : List (String × (Nat → String)) :=
   [("k", nestList "k"), ("p", nestList "p"), ("q", nestList "q"), ("r", nestList "r"),
    ("m", nestList "m"), ("n", nestList "n"), ("s", nestList "s"), ("t", nestList "t"),
-   ("u", nestList "u"), ("v", nestPrefix "v"), ("kPair", kPair), ("hInList", hInList)]
+   ("u", nestList "u"), ("v", nestPrefix "v"), ("kPair", kPair), ("hInList", hInList),
+   ("hw", hw)]
 
 -- Each family reports one error, for its outermost ambiguous op.
 /--
@@ -505,10 +521,45 @@ info: [("k", ["<growth>:2:5: error: Parsing ambiguity: the input parses as each 
   ("v", ["<growth>:2:5: error: Parsing ambiguity: the input parses as each of [ParseGrowth.v1, ParseGrowth.v2]\n"]),
   ("kPair", ["<growth>:2:5: error: Parsing ambiguity: the input parses as each of [ParseGrowth.k1, ParseGrowth.k2]\n"]),
   ("hInList",
-    ["<growth>:2:6: error: Parsing ambiguity: the input parses as each of [ParseGrowth.h1, ParseGrowth.h2]\n"])]
+    ["<growth>:2:6: error: Parsing ambiguity: the input parses as each of [ParseGrowth.h1, ParseGrowth.h2]\n"]),
+  ("hw", ["<growth>:2:5: error: Parsing ambiguity: the input parses as each of [ParseGrowth.h1, ParseGrowth.h2]\n"])]
 -/
 #guard_msgs in
 #eval listFamilies.mapM fun (name, mk) => return (name, ← elabMessages (mk 1))
+
+/-- The categories that the parser memoizes when a program opens `dialect`. -/
+def memoCategoriesOf (dialect : String) : Lean.CoreM (Std.HashSet Lean.Name) := do
+  let loaded := (dialectExt.getState (← Lean.getEnv)).loaded
+  let s0 : Elab.DeclState := { openDialects := #[], openDialectSet := {} }
+  return ((s0.ensureLoaded! loaded "Init").ensureLoaded! loaded dialect).memoCategories
+
+-- The parser memoizes every category of the open dialects except those with at most one
+-- argument slot, which must be fixed: `E` and `Init.Expr` fill many; `Suf` fills one, after
+-- the argument `x` of `g`; `W` fills one fixed slot, and `Command` none.
+/-- info: [true, true, false, true, false] -/
+#guard_msgs in
+#eval do
+  let memo ← memoCategoriesOf "ParseGrowth"
+  return [`ParseGrowth.E, `Init.Expr, `ParseGrowth.W, `ParseGrowth.Suf, `Init.Command].map
+    memo.contains
+
+-- The parser skips the memo table for the categories outside the set: parsing `w (a)` as
+-- an `E` stores entries for `E` and none for `W`; without the set, it stores both.
+/-- info: [(true, false), (true, true)] -/
+#guard_msgs in
+#eval do
+  let env ← Lean.getEnv
+  let loaded := (dialectExt.getState env).loaded
+  let s0 : Elab.DeclState := { openDialects := #[], openDialectSet := {} }
+  let s := (s0.ensureLoaded! loaded "Init").ensureLoaded! loaded "ParseGrowth"
+  let text := "w (a)"
+  let input : Lean.Parser.InputContext :=
+    { inputString := text, fileName := "<memo>", fileMap := .ofString text }
+  return [some s.memoCategories, none].map fun memo =>
+    let ps := Parser.runCatParser s.tokenTable s.parserMap env input 0 text.rawEndPos
+      q`ParseGrowth.E (memoCategories := memo)
+    let names := ps.cache.parserCache.keys.map Lean.Parser.ParserCacheKey.parserName
+    (names.contains `ParseGrowth.E, names.contains `ParseGrowth.W)
 
 -- The memo table keeps ambiguous ops with list arguments linear: multiplying `n` by 4, from
 -- 4 to 16, must multiply the allocations beyond those of `n = 1` by less than 8 (15/3 = 5 if
@@ -533,5 +584,165 @@ info: [("k", ["<growth>:2:5: error: Parsing ambiguity: the input parses as each 
       failed := failed.push s!"{name}: from {a4 - a1} to {a16 - a1}"
   unless failed.isEmpty do
     throwError "allocations beyond n = 1, when `n` grew from 4 to 16, grew {failed}"
+
+-- Slots in each position of an op's syntax: two fixed slots (`Two`) or one (`One`); a list
+-- and an `Option` (`Lst`); inside `indent` (`Ind`); under a passthrough op (`Pas`); after
+-- another argument (`Aft`); and a trailing op, whose left operand is not a slot (`Tr`,
+-- with one fixed slot besides) and whose other slots are not fixed (`TrArg`). Then one
+-- fixed slot each inside `indent` (`Ind1`), under a passthrough op (`PasL`) and under
+-- `Option` (`Opt`), none memoized; and a list under `Option` (`OptSeq`), memoized.
+#dialect
+dialect ParseGrowthSlots;
+category S;
+category Two;
+op twoA () : Two => "ta";
+op two1 (x : Two) : S => "two1 " x;
+op two2 (x : Two) : S => "two2 " x;
+category One;
+op oneA () : One => "oa";
+op one (x : One) : S => "one " x;
+category Lst;
+op lstA () : Lst => "la";
+op lst (xs : CommaSepBy Lst, o : Option Lst) : S => "lst [" xs "]" o;
+category Ind;
+op indA () : Ind => "ia";
+op ind (x : Ind, y : Ind) : S => "ind" indent(2, x " " y);
+category Pas;
+op pasA () : Pas => "pa";
+category PasOut;
+op pas1 (x : Pas) : PasOut => x;
+op pas2 (x : Pas) : S => "pas " x;
+category Tr;
+category TrArg;
+op trArgA () : TrArg => "xa";
+op trA () : Tr => "tr";
+op trl (l : Tr, y : TrArg) : Tr => @[prec(20), leftassoc] l " ! " y;
+op tr (x : Tr) : S => "t " x;
+category Aft;
+op aftA () : Aft => "fa";
+op aft (x : Two, y : Aft) : S => "aft " x " " y;
+category Ind1;
+op ind1A () : Ind1 => "ja";
+op ind1 (x : Ind1) : S => "ind1" indent(2, x);
+category PasL;
+op pasLA () : PasL => "pl";
+op pasL (x : PasL) : S => x;
+category Opt;
+op optA () : Opt => "oo";
+op opt (o : Option Opt) : S => "opt " o;
+category OptSeq;
+op optSeqA () : OptSeq => "os";
+op optSeq (o : Option (Seq OptSeq)) : S => "optseq " o;
+op s (x : S) : Command => "s " x ";";
+#end
+
+/-- info: [true, false, true, true, true, true, false, true, false, false, false, true] -/
+#guard_msgs in
+#eval do
+  let memo ← memoCategoriesOf "ParseGrowthSlots"
+  return [`ParseGrowthSlots.Two, `ParseGrowthSlots.One, `ParseGrowthSlots.Lst,
+    `ParseGrowthSlots.Ind, `ParseGrowthSlots.Pas, `ParseGrowthSlots.Aft, `ParseGrowthSlots.Tr,
+    `ParseGrowthSlots.TrArg, `ParseGrowthSlots.Ind1, `ParseGrowthSlots.PasL,
+    `ParseGrowthSlots.Opt, `ParseGrowthSlots.OptSeq].map memo.contains
+
+-- A category with one slot after another argument (`C`, after `xs` in `dop`) is reached
+-- from several starts of its op at one position: in `top a1 a2 … an : { 1 2 … n } !…!`,
+-- `M` tries `mD` at each `ak`, and each `D` reaches `C` at the same `{`. So `C` is
+-- memoized, and parsing costs no more allocations than with every category memoized.
+#dialect
+dialect ParseGrowthReach;
+category Ids;
+op one (x : Ident) : Ids => x;
+op cons (x : Ident, r : Ids) : Ids => x " " r;
+category C;
+op blk (xs : Seq Num) : C => "{" xs "}";
+category D;
+op dop (xs : Ids, c : C) : D => xs ":" c;
+category M;
+op mD (d : D) : M => d;
+op mcons (x : Ident, m : M) : M => x " " m "!";
+op top (m : M) : Command => "top " m ";";
+#end
+
+#guard_msgs in
+#eval do
+  let env ← Lean.getEnv
+  let loaded := (dialectExt.getState env).loaded
+  let s0 : Elab.DeclState := { openDialects := #[], openDialectSet := {} }
+  let s := (s0.ensureLoaded! loaded "Init").ensureLoaded! loaded "ParseGrowthReach"
+  let n := 200
+  let text := "top " ++ " ".intercalate ((List.range n).map (s!"a{·}")) ++ " : { " ++
+    " ".intercalate ((List.range n).map toString) ++ " } " ++
+    String.join (List.replicate (n - 1) "!") ++ ";"
+  let input : Lean.Parser.InputContext :=
+    { inputString := text, fileName := "<reach>", fileMap := .ofString text }
+  let parse (memo : Option (Std.HashSet Lean.Name)) : Lean.CoreM Unit := do
+    let ps := Parser.runCatParser s.tokenTable s.parserMap env input 0 text.rawEndPos
+      q`Init.Command (memoCategories := memo)
+    unless !ps.hasError && ps.pos == text.rawEndPos do throwError "the input did not parse"
+  let all ← allocations (parse none)
+  let rule ← allocations (parse (some s.memoCategories))
+  unless rule < 2 * all do
+    throwError "allocations: {rule} with the set, {all} with every category memoized"
+
+/-- What parsing `text` as one `Init.Command` returns, with `Init` and `dialect` open and
+`memo` as the set of memoized categories (`none`: every category): the final position,
+the error, the errors recovered from (each with its position), and the syntax stack. -/
+def parseWith (dialect text : String) (memo : Elab.DeclState → Option (Std.HashSet Lean.Name)) :
+    Lean.CoreM (Nat × Option String × List (Nat × String) × Array Lean.Syntax) := do
+  let env ← Lean.getEnv
+  let loaded := (dialectExt.getState env).loaded
+  let s0 : Elab.DeclState := { openDialects := #[], openDialectSet := {} }
+  let s := (s0.ensureLoaded! loaded "Init").ensureLoaded! loaded dialect
+  let input : Lean.Parser.InputContext :=
+    { inputString := text, fileName := "<same>", fileMap := .ofString text }
+  let ps := Parser.runCatParser s.tokenTable s.parserMap env input 0 text.rawEndPos
+    q`Init.Command (memoCategories := memo s)
+  return (ps.pos.byteIdx, ps.errorMsg.map toString, ps.recoveredErrors.toList.map fun (p, _, e) => (p.byteIdx, toString e),
+    ps.stxStack.toSubarray.toArray)
+
+/-- Commands of this file's dialects that parse, each with its dialect: the growth families
+at depths 1 to 3, spines, trailing optionals, the ops of `ParseGrowthSlots` but its trailing
+one, and the inputs of the stamp checks. -/
+def sameParseInputs : List (String × String) :=
+  (listFamilies.flatMap fun (_, mk) =>
+    [1, 2, 3].map fun n => ("ParseGrowth", (mk n).replace "program ParseGrowth;\n" "")) ++
+  (["eval ---a;", "eval a + a + a;", "eval [a, -a];", "eval g g a ;", "eval g a :: -a;",
+    "eval w (a);", "eval h a;"].map ("ParseGrowth", ·)) ++
+  (["s two1 ta;", "s two2 ta;", "s one oa;", "s lst [la, la] la;", "s lst [] ;", "s ind ia ia;",
+    "s pas pa;", "s t tr;", "s aft ta fa;", "s ind1 ja;", "s pl;", "s opt oo;",
+    "s opt ;", "s optseq os os;", "s optseq ;"].map ("ParseGrowthSlots", ·)) ++
+  (["top a0 : { 0 } ;", "top a0 a1 a2 : { 0 1 2 } !!;"].map ("ParseGrowthReach", ·)) ++
+  (["stamp a + -x + [a, -a, x] ;", "stamp a + a + a;", "stamp ---x;", "stamp g a ;",
+    "stamp g a :: -a;\n", "stamp t a ;", "stamp t a tl x ;", "stamp h a + 7 ;",
+    "stamp a + h 7 ;"].map ("ParseGrowthStamp", ·))
+
+-- Skipping the memo table changes the cost of a parse, never its result. Each input above,
+-- and three broken copies of it (without its `;`, with its first keyword doubled, cut in
+-- half), parses to the same final position, error, recovered errors and syntax stack, with
+-- the same source ranges and whitespace, with every category memoized and with only those
+-- of `DeclState.memoCategories`. Each input must parse without error, and each copy must
+-- end in one. The counts are the texts parsed and those that end in an error.
+/-- info: (288, 216) -/
+#guard_msgs in
+#eval do
+  let mut differ : Array String := #[]
+  let mut failed : Array String := #[]
+  let mut errors := 0
+  for ((dialect, text) : String × String) in sameParseInputs do
+    let keyword := (text.splitOn " ").head!
+    for t in [text, text.replace ";" "", keyword ++ " " ++ text,
+        String.ofList (text.toList.take (text.length / 2))] do
+      let all ← parseWith dialect t fun _ => none
+      let rule ← parseWith dialect t fun s => some s.memoCategories
+      let same := all.1 == rule.1 && all.2.1 == rule.2.1 && all.2.2.1 == rule.2.2.1 &&
+        all.2.2.2.size == rule.2.2.2.size &&
+        (all.2.2.2.zip rule.2.2.2).all fun (a, b) => a == b && sameRanges a b && sameWhitespace a b
+      unless same do differ := differ.push s!"{dialect}: {t}"
+      if all.2.1.isSome then errors := errors + 1
+      if all.2.1.isSome == (t == text) then failed := failed.push s!"{dialect}: {t}"
+  unless failed.isEmpty do throwError "inputs that do not parse, or copies that do: {failed}"
+  unless differ.isEmpty do throwError "the parse differs without the memo table: {differ}"
+  return (sameParseInputs.length * 4, errors)
 
 end

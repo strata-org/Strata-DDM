@@ -845,15 +845,48 @@ def prattParser (cat : QualifiedIdent) (tables : PrattParsingTables) (behavior :
   else
     trailingLoop cat tables c s
 
+/-- The name under which Lean's memo table (`withCacheFn`) stores the parses of `cat`
+(`Dialect.Category`); `memoCategoriesExt` holds the same names. -/
+def memoName (cat : QualifiedIdent) : Name :=
+  (Name.mkSimple cat.dialect).str cat.name
+
+/--
+The parser of category `cat`, from the tables in `parserExt`.
+
+It goes through Lean's memo table (`withCacheFn`) only when `cat` is in
+`memoCategoriesExt` (or the extension is `none`), and the elaborator puts there every
+category of the open dialects except those with at most one argument slot, which must be
+fixed (`DeclParser.slotCategories`, `DeclState.memoCategories`).
+The set holds the names that `withCacheFn` uses (`Dialect.Category`), whose hashes are
+stored, so a lookup does not hash the category's strings.
+The memo table pays when two parse paths reach a category at the same position, as the
+alternatives of an ambiguous op do. A category whose one slot is fixed is reached only
+from that slot, at a position that the op's start determines; so it is parsed again only
+when its op is parsed again at the same start, and that op's category is memoized or, in
+turn, has one fixed slot. How many categories are of this kind depends on the dialect (in
+Core, the categories of operator names, such as `UnaryArithInt`), and for them the table
+only costs time and memory. Skipping it changes how often a category is parsed, not
+what it returns.
+-/
 def dynamicParser (cat : QualifiedIdent) : Parser :=
-  let cacheName := (Name.mkSimple cat.dialect).str cat.name
-  { fn := Lean.Parser.withCacheFn cacheName fun c s =>
+  let cacheName := memoName cat
+  let body : ParserFn := fun c s =>
     let parserState := parserExt.getState c.env
     match parserState[cat]? with
     | some tables =>
       prattParser cat tables .both c s
     | none =>
       s.mkUnexpectedError s!"Unknown category {cat.fullName}"
+  { fn := fun c s =>
+      let memo :=
+        match memoCategoriesExt.getState c.env with
+        | none => true
+        | some cats => cats.contains cacheName
+      if memo then Lean.Parser.withCacheFn cacheName body c s
+      -- Without the memo table, keep what `withCacheFn` resets before it parses. Its
+      -- other step, cutting the stack below the start, is left out on purpose: no parser
+      -- below reads the stack under the size it captured.
+      else body c { s with lhsPrec := 0, errorMsg := none }
   }
 
 /--
@@ -910,6 +943,10 @@ structure DeclParser where
   outerPrec : Nat
   isLeading : Bool
   parser : Parser
+  /-- The category of each argument slot `parser` reads, with list and `Option` wrappers
+  removed, once per slot, and whether the slot is *fixed*: the op is leading, only literal
+  atoms come before the slot, and the slot is not a list. -/
+  slotCategories : Array (QualifiedIdent × Bool)
 
 class ParsingContext where
   fixedParsers : Std.HashMap QualifiedIdent Parser := {}
@@ -1067,6 +1104,36 @@ private def prependSyntaxDefAtomParser (ctx : ParsingContext) (argDecls : ArgDec
 private def liftToKind (ctx : ParsingContext) (o : List SyntaxDefAtom) (argDecls : ArgDecls) : Parser :=
   o.foldr (init := skip) (prependSyntaxDefAtomParser ctx argDecls)
 
+/-- The category on which `catParser` calls `atomCatParser`: `cat` without its list and
+`Option` wrappers. -/
+private partial def baseCategory (cat : SyntaxCat) : QualifiedIdent :=
+  if SepFormat.isParametricCategory cat.name then
+    if h : 0 < cat.args.size then baseCategory cat.args[0] else cat.name
+  else cat.name
+
+/-- Whether `cat` is a list, possibly under `Option`. -/
+private partial def isList (cat : SyntaxCat) : Bool :=
+  (SepFormat.fromCategoryName? cat.name).isSome ||
+    (cat.name == q`Init.Option && if h : 0 < cat.args.size then isList cat.args[0] else false)
+
+/-- The base category of each argument slot in `atoms` of a leading op, in order, once per
+slot, and whether the slot is fixed (only literal atoms before it, and not a list). -/
+private partial def slotCategoriesOf (argDecls : ArgDecls) (atoms : List SyntaxDefAtom) :
+    Array (QualifiedIdent × Bool) :=
+  (go atoms (#[], true)).1
+where
+  go (atoms : List SyntaxDefAtom) (acc : Array (QualifiedIdent × Bool) × Bool) :
+      Array (QualifiedIdent × Bool) × Bool :=
+    atoms.foldl (init := acc) fun (slots, fixed) o =>
+      match o with
+      | .ident v _ =>
+        if h : v < argDecls.size then
+          let cat := argDecls[v].kind.categoryOf
+          (slots.push (baseCategory cat, fixed && !isList cat), false)
+        else (slots, false)
+      | .str _ => (slots, fixed)
+      | .indent _ args => go args.toList (slots, fixed)
+
 def opSyntaxParser (ctx : ParsingContext)
                    (category : QualifiedIdent)
                    (ident : QualifiedIdent)
@@ -1094,7 +1161,8 @@ def opSyntaxParser (ctx : ParsingContext)
       category,
       outerPrec := maxPrec,
       isLeading := true,
-      parser := node n p >> setLhsPrec maxPrec
+      parser := node n p >> setLhsPrec maxPrec,
+      slotCategories := slotCategoriesOf argDecls [.ident 0 0]
     }
   | .std atoms prec =>
     match checkLeftRec category argDecls atoms.toList with
@@ -1107,7 +1175,9 @@ def opSyntaxParser (ctx : ParsingContext)
         category,
         outerPrec := prec,
         isLeading := false,
-        parser := trailingNode n prec minLeftPrec p
+        parser := trailingNode n prec minLeftPrec p,
+        -- The trailing loop can reach one position after left operands from several starts.
+        slotCategories := (slotCategoriesOf argDecls args).map fun (cat, _) => (cat, false)
       }
     | .isLeading [] =>
       let fn (c : ParserContext) (s : ParserState) : ParserState :=
@@ -1120,7 +1190,8 @@ def opSyntaxParser (ctx : ParsingContext)
         category,
         outerPrec := prec,
         isLeading := true,
-        parser := node n { fn := fn } >> setLhsPrec prec
+        parser := node n { fn := fn } >> setLhsPrec prec,
+        slotCategories := #[]
       }
     | .isLeading args =>
       let p := liftToKind ctx args argDecls
@@ -1128,7 +1199,8 @@ def opSyntaxParser (ctx : ParsingContext)
         category,
         outerPrec := prec,
         isLeading := true,
-        parser := node n p >> setLhsPrec prec
+        parser := node n p >> setLhsPrec prec,
+        slotCategories := slotCategoriesOf argDecls args
       }
 
 def fnDeclParser (ctx : ParsingContext) (dialect : DialectName) (decl : FunctionDecl) : Except StrataFormat DeclParser := do
@@ -1162,9 +1234,11 @@ def runCatParser (tokenTable : TokenTable)
                  (leanEnv : Lean.Environment)
                  (inputContext : InputContext)
                  (pos stopPos : String.Pos.Raw) (cat : QualifiedIdent)
-                 (stringLiteralDecoder : Option StringLiteralDecoder := none) :
+                 (stringLiteralDecoder : Option StringLiteralDecoder := none)
+                 (memoCategories : Option (Std.HashSet Name) := none) :
                  Lean.Parser.ParserState :=
   let leanEnv := parserExt.modifyState leanEnv (fun _ => parsingTableMap)
+  let leanEnv := memoCategoriesExt.modifyState leanEnv (fun _ => memoCategories)
   let leanEnv := stringLiteralDecoderExt.modifyState leanEnv (fun _ => stringLiteralDecoder)
   let pmc : ParserModuleContext := { env := leanEnv, options := {} }
   let leanParserState : Lean.Parser.ParserState := {

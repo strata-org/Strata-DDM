@@ -2198,9 +2198,11 @@ private def expandSingleTemplate1
              constructors in datatype '{datatypeName}'"
       if defined && template.scope == .fieldProjection then
         modify fun s =>
-          let accessor := s.gctx.vars.size - 1
-          { s with gctx := s.gctx.addFieldProjection datatypeIndex fieldName
-                     { accessor, fieldType := fieldTp } }
+          match s.gctx.findIndex? funcName with
+          | some accessor =>
+            { s with gctx := s.gctx.addFieldProjection datatypeIndex fieldName
+                       { accessor, fieldType := fieldTp } }
+          | none => s
 
 /--
 Register constructor signatures and expand function templates for a

@@ -17,4 +17,9 @@ public abbrev PrattParsingTableMap := Std.HashMap QualifiedIdent Parser.PrattPar
 public initialize parserExt : EnvExtension PrattParsingTableMap ←
   registerEnvExtension (pure {})
 
+/-- The categories whose parses go through Lean's memo table, by name (`Dialect.Category`);
+`none` memoizes every category. -/
+public initialize memoCategoriesExt : EnvExtension (Option (Std.HashSet Name)) ←
+  registerEnvExtension (pure none)
+
 end StrataDDM

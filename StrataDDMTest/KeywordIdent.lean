@@ -386,17 +386,30 @@ poly (|var| : Type) : |var| -> |var|;
 function g<|function|, |var|>(x : |function| -> |var|) : |var|;
 #end).program
 
--- A known limitation: the elaborator reads the type variable `|a.b|` as the qualified name of
--- type `b` in dialect `a`.
+-- A name with one dot reads as the qualified name of type `b` in dialect `a`, unless the name
+-- is bound: a type variable, or a type the program declares.
 /--
-error: Undeclared type or category a.b.
----
+info: program KeywordTypes;
+function m<a.b>(x:a.b) : a.b;type_fn c.d;var z : c.d;type_fn e.f(a:Type);var w : e.f c.d;
+-/
+#guard_msgs in
+#eval roundTrip (#strata
+program KeywordTypes;
+function m<|a.b|>(x : |a.b|) : |a.b|;
+type_fn c.d;
+var z : c.d;
+type_fn e.f(a : Type);
+var w : e.f c.d;
+#end).program
+
+-- With no type bound under it, the name is still the qualified one.
+/--
 error: Undeclared type or category a.b.
 -/
 #guard_msgs in
 example := #strata
 program KeywordTypes;
-function m<|a.b|>(x : |a.b|) : |a.b|;
+var x : a.b;
 #end
 
 -- A dialect definition is read with StrataDDL's tokens, not with those of the dialects it

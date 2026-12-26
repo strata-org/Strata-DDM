@@ -46,6 +46,7 @@ deriving Inhabited
 def initParsers : Parser.ParsingContext where
   fixedParsers := .ofList [
     (q`Init.Ident, Parser.identifier),
+    (q`Init.ProjFieldName, Parser.fieldName),
     (q`Init.Num, Parser.numLit),
     (q`Init.ByteArray, Parser.byteArray),
     (q`Init.Decimal, Parser.decimalLit),

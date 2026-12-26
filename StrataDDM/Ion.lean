@@ -1507,9 +1507,18 @@ instance : CachedToIon Dialect where
       a := a.push <| .struct #[(ionSymbol! "type", ionSymbol! "option"),
                                (ionSymbol! "name", .string "typecheck"),
                                (ionSymbol! "value", .string "off")]
+    if d.dotProjection then
+      a := a.push <| .struct #[(ionSymbol! "type", ionSymbol! "option"),
+                               (ionSymbol! "name", .string "dotProjection"),
+                               (ionSymbol! "value", .string "on")]
     for decl in d.declarations do
       a := a.push <| (← ionRef! decl)
     return .list a
+
+/-- The options a dialect's Ion sets. -/
+private structure DialectOptions where
+  typecheck : Bool := true
+  dotProjection : Bool := false
 
 public def fromIonFragment (dialect : DialectName) (f : Ion.Fragment) : Except String Dialect := do
   let ctx : FromIonContext := ⟨f.symbols⟩
@@ -1522,9 +1531,9 @@ public def fromIonFragment (dialect : DialectName) (f : Ion.Fragment) : Except S
       throw s!"Missing type symbol"
     if nameId = .zero then
       throw s!"Missing name symbol"
-  let (imports, decls, typecheck) ← f.values.foldlM
-      (init := (#[], #[], true)) (start := f.offset)
-      fun (imports, decls, typecheck) v => do
+  let (imports, decls, opts) ← f.values.foldlM
+      (init := (#[], #[], ({} : DialectOptions))) (start := f.offset)
+      fun (imports, decls, opts) v => do
     let fields ← FromIonM.asStruct0 v ⟨f.symbols⟩
     let some (_, val) := fields.find? (·.fst == typeId)
       | throw s!"Could not find type in {repr fields}"
@@ -1533,7 +1542,7 @@ public def fromIonFragment (dialect : DialectName) (f : Ion.Fragment) : Except S
       let some (_, val) := fields.find? (·.fst == nameId)
         | throw "Could not find import"
       let i ← FromIonM.asString "Import name" val ctx
-      pure (imports.push i, decls, typecheck)
+      pure (imports.push i, decls, opts)
     | "option" =>
       if valueId = .zero then
         throw "Could not find option value"
@@ -1544,18 +1553,23 @@ public def fromIonFragment (dialect : DialectName) (f : Ion.Fragment) : Except S
         | throw "Could not find option value"
       let optValue ← FromIonM.asString "Option value" valueVal ctx
       match optName, optValue with
-      | "typecheck", "off" => pure (imports, decls, false)
-      | "typecheck", "on" => pure (imports, decls, true)
+      | "typecheck", "off" => pure (imports, decls, { opts with typecheck := false })
+      | "typecheck", "on" => pure (imports, decls, { opts with typecheck := true })
       | "typecheck", v => throw s!"Expected 'on' or 'off' for option 'typecheck', got '{v}'"
+      | "dotProjection", "off" => pure (imports, decls, { opts with dotProjection := false })
+      | "dotProjection", "on" => pure (imports, decls, { opts with dotProjection := true })
+      | "dotProjection", v =>
+        throw s!"Expected 'on' or 'off' for option 'dotProjection', got '{v}'"
       | name, _ => throw s!"Unknown option '{name}'"
     | name =>
       let decl ← Decl.fromIonFields name fields ctx
-      pure (imports, decls.push decl, typecheck)
+      pure (imports, decls.push decl, opts)
   return {
     name := dialect
     imports := imports
     declarations := decls
-    typecheck := typecheck
+    typecheck := opts.typecheck
+    dotProjection := opts.dotProjection
   }
 
 instance : FromIon Dialect where

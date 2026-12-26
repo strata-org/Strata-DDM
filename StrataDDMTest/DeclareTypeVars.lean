@@ -96,7 +96,7 @@ function lookup<k, v>(m : Map k v, key : k) : v;
 
 /--
 info: program TestDeclareTVar;
-function lookup<k, v>(m:(Map v k), key:k) : v;
+function lookup<k, v>(m:(Map k v), key:k) : v;
 -/
 #guard_msgs in
 #eval IO.println typeParamInMapPgm

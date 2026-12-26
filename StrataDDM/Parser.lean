@@ -84,6 +84,17 @@ abbrev StringLiteralDecoder :=
 initialize stringLiteralDecoderExt :
     EnvExtension (Option StringLiteralDecoder) ← registerEnvExtension (pure none)
 
+/-- Lexer settings that are fixed for a whole parse. -/
+structure LexOptions where
+  /-- Whether a `.` that `isProjectionDot` accepts ends an identifier. A token beginning with
+  `.`, such as `.field`, still wins when it matches whole, so such a field is written `r.|field|`.
+  A keyword spelling a whole dotted name, such as `str.len`, is still its token, so a projection
+  from `str` is written `(str).len` or `|str|.len`. -/
+  dotProjection : Bool := false
+deriving Inhabited
+
+initialize lexOptionsExt : EnvExtension LexOptions ← registerEnvExtension (pure {})
+
 def TokenTable.addParser (tt : TokenTable) (p : Parser) : TokenTable :=
   let tkns := p.info.collectTokens []
   tkns.foldl (λtt t => tt.insert t t) tt
@@ -158,6 +169,10 @@ def stringInputContext (fileName : System.FilePath) (contents : String) : InputC
 private def isIdFirstOrBeginEscape (c : Char) : Bool :=
   strataIsIdFirst c || isIdBeginEscape c
 
+/-- Whether a field name after `.` can begin with `c`. -/
+def canBeginFieldName (c : Char) : Bool :=
+  isIdFirstOrBeginEscape c || c == '|'
+
 private def isToken (idStartPos idStopPos : String.Pos.Raw) (tk : Option Token) : Bool :=
   match tk with
   | none    => false
@@ -178,11 +193,19 @@ s.lhsPrec is used in trailing nodes to indicate the precedence of the leading no
 To respect the invariant, we need to check that the lhsPrec is at least the minimum
 first argument precedence.
 -/
-private def trailingNode (n : SyntaxNodeKind) (prec minLhsPrec : Nat) (p : Parser) : TrailingParser :=
+private def trailingNode (n : SyntaxNodeKind) (prec minLhsPrec : Nat) (p : Parser)
+    (needsDotProjection : Bool := false) : TrailingParser :=
   { info := nodeInfo n p.info
     fn :=
       fun c s =>
-        if c.prec ≥ prec then
+        if needsDotProjection && !(lexOptionsExt.getState c.env).dotProjection then
+          s.mkUnexpectedError "field projection is not enabled for this dialect"
+        -- A projection is written `e.f`, with nothing between `e`, `.` and `f`; otherwise the
+        -- rule backs off, so a dialect rule with `.` after an expression still parses.
+        else if needsDotProjection && c.get s.pos == '.' && (s.stxStack.back.getTrailingSize > 0
+            || c.atEnd (c.next s.pos) || !canBeginFieldName (c.get (c.next s.pos))) then
+          s.mkUnexpectedError "expected a field name directly after an expression and '.'"
+        else if c.prec ≥ prec then
           s.mkUnexpectedError "unexpected token at this precedence level; consider parenthesizing the term"
         else if s.lhsPrec < minLhsPrec then
           s.mkUnexpectedError "unexpected token at this precedence level; consider parenthesizing the term"
@@ -292,20 +315,44 @@ private def mkTokenAndFixPos (startPos : String.Pos.Raw) (tk : Option Token) : P
       let atom      := Parser.mkAtom (SourceInfo.original leading startPos trailing stopPos) tk
       s.pushSyntax atom
 
+private def mkIdAtom (startPos startPart stopPart : String.Pos.Raw) : ParserFn := fun c s =>
+  let val := c.extract startPart stopPart
+  let stopPos         := s.pos
+  let rawVal          := c.substring startPos stopPos
+  let s               := whitespace c s
+  let trailingStopPos := s.pos
+  let leading         := c.mkEmptySubstringAt startPos
+  let trailing        := c.substring (startPos := stopPos) (stopPos := trailingStopPos)
+  let info            := SourceInfo.original leading startPos trailing stopPos
+  let atom            := mkIdent info rawVal (.str .anonymous val)
+  s.pushSyntax atom
+
 private def mkIdResult (startPos : String.Pos.Raw) (tk : Option Token) (startPart stopPart : String.Pos.Raw) : ParserFn := fun c s =>
   if isToken startPos s.pos tk then
     mkTokenAndFixPos startPos tk c s
   else
-    let val := c.extract startPart stopPart
-    let stopPos         := s.pos
-    let rawVal          := c.substring startPos stopPos
-    let s               := whitespace c s
-    let trailingStopPos := s.pos
-    let leading         := c.mkEmptySubstringAt startPos
-    let trailing        := c.substring (startPos := stopPos) (stopPos := trailingStopPos)
-    let info            := SourceInfo.original leading startPos trailing stopPos
-    let atom            := mkIdent info rawVal (.str .anonymous val)
-    s.pushSyntax atom
+    mkIdAtom startPos startPart stopPart c s
+
+/--
+The position of the first `.` in `[start, stop)` that `isProjectionDot` splits
+at, or that is a single `.` ending the range directly before `|` or `«`, or
+`stop`.
+-/
+private def projectionDotPos (c : ParserContext) (start stop : String.Pos.Raw) : String.Pos.Raw :=
+  Id.run do
+    let mut prev := c.get start
+    let mut i := c.next start
+    while i < stop do
+      let curr := c.get i
+      let j := c.next i
+      if curr == '.' && j < stop && isProjectionDot prev (c.get j) then
+        return i
+      if curr == '.' && j == stop && prev != '.' && !c.atEnd j
+          && (c.get j == '|' || isIdBeginEscape (c.get j)) then
+        return i
+      prev := curr
+      i := j
+    return stop
 
 /-- Push `(Syntax.node tk <new-atom>)` onto syntax stack if parse was successful. -/
 private def mkNodeToken (n : SyntaxNodeKind) (startPos : String.Pos.Raw) : ParserFn := fun c s => Id.run do
@@ -424,7 +471,18 @@ def identFnAux (startPos : String.Pos.Raw) (tk : Option Token) : ParserFn := fun
       let startPart := i
       let s         := takeWhileFn strataIsIdRest c (s.next c i)
       let stopPart  := s.pos
-      mkIdResult startPos tk startPart stopPart c s
+      if (lexOptionsExt.getState c.env).dotProjection then
+        -- Tokens are matched against the whole run of name characters, as without the option.
+        if isToken startPos stopPart tk then
+          mkTokenAndFixPos startPos tk c s
+        else
+          let stopPart := projectionDotPos c startPart stopPart
+          -- A keyword before the dot, as in `this.f`, is still its token.
+          match tk, c.tokens.find? (c.extract startPart stopPart) with
+          | some _, some ptk => mkTokenAndFixPos startPos (some ptk) c s
+          | _, _ => mkIdAtom startPos startPart stopPart c (s.setPos stopPart)
+      else
+        mkIdResult startPos tk startPart stopPart c s
     else
       mkTokenAndFixPos startPos tk c s
 
@@ -585,6 +643,18 @@ private def tokenFnAux : ParserFn := fun c s =>
     numberFnAux c s
   else
     let tk := c.tokens.matchPrefix c.inputString i
+    -- A token that ends inside a name, as `.field` in `r.fields`, gives way to a projection `.`.
+    let prev := c.get (i.prev c.inputString)
+    let tk := match tk with
+      | some t =>
+        if curr == '.' && (lexOptionsExt.getState c.env).dotProjection && t.length > 1
+            && strataIsIdRest t.back && !c.atEnd (i + t) && strataIsIdRest (c.get (i + t))
+            && i.byteIdx > 0
+            && (strataIsIdRest prev && prev != '.' || isIdEndEscape prev || ")]}|".contains prev)
+            && canBeginFieldName (c.getNext i) then
+          c.tokens.find? "."
+        else tk
+      | none => tk
     identFnAux i tk c s
 
 private def updateTokenCache (startPos : String.Pos.Raw) (s : ParserState) : ParserState :=
@@ -648,6 +718,21 @@ def identifier : Parser := {
     else
       s.mkUnexpectedTokenError "identifier"
   info := mkAtomicInfo "ident"
+}
+
+/--
+A field name after `.`: an identifier, read without matching keyword tokens so
+that a field may be spelled like a keyword.
+-/
+def fieldName : Parser := {
+  fn   := fun c s =>
+    let i := s.pos
+    if !c.atEnd i && canBeginFieldName (c.get i) then
+      identFnAux i none c s
+    else
+      let s := tokenFn ["field name"] c s
+      if s.hasError then s else s.mkUnexpectedTokenError "field name"
+  info := mkAtomicInfo "fieldName"
 }
 
 def numLit : Parser := {
@@ -854,19 +939,55 @@ def memoName (cat : QualifiedIdent) : Name :=
 The parser of category `cat`, from the tables in `parserExt`.
 
 It goes through Lean's memo table (`withCacheFn`) only when `cat` is in
-`memoCategoriesExt` (or the extension is `none`), and the elaborator puts there every
-category of the open dialects except those with at most one argument slot, which must be
-fixed (`DeclParser.slotCategories`, `DeclState.memoCategories`).
-The set holds the names that `withCacheFn` uses (`Dialect.Category`), whose hashes are
+`memoCategoriesExt` (or the extension is `none`).
+
+**Which categories skip the memo table.** The table pays when two parse paths reach a
+category at the same position, as the alternatives of an ambiguous op do: the second path
+reuses the first one's parse. A category gains nothing from it when every path that reaches
+it passes through one enclosing parse that is memoized itself: the enclosing parse runs once
+per position, so the inner one does too, and its entries would be written but never read.
+The elaborator finds such categories from the grammar alone (`DeclState.memoCategories`):
+over the open dialects, at most one argument slot reads the category, and that slot is
+fixed (`DeclParser.slotCategories`): its op is leading, only literal tokens come before
+it, and it is not a list. Then the category starts only right after those tokens, so it is
+parsed at a position again only when its op is parsed again at the same start; that op
+builds a category that is memoized or, in turn, has one fixed slot, and so on up to a
+memoized category, or to a category that no slot reads (such as `Init.Command`), which is
+parsed once per start. Every other category is memoized.
+
+**An example**, an excerpt of the dialect `ParseGrowth` of
+`StrataDDMTest/ParseGrowth.lean`, whose checks pin the three decisions below:
+```
+category E;
+op atom () : E => "a";
+op h1 (x : E) : E => "h " x;
+op h2 (x : E) : E => "h " x;
+category W;
+op wrap (x : E) : W => "(" x ")";
+op w (x : W) : E => "w " x;
+category Suf;
+op suf (x : E) : Suf => "::" x;
+op g (x : E, s : Option Suf) : E => "g " x s;
+```
+- `W` skips the table. One slot reads it, the `x` of `w`, right after the literal `"w "`;
+  so a `W` starts only right after a `w`. In `h w (h w (a))`, the ops `h1` and `h2` both
+  parse the `E` that starts at the first `w`: the first of them reaches `W` at the first
+  `(`, and the second finds that `E` in the memo table and never reaches `W`. So a memo
+  entry for that `W` would never be read.
+- `E` is memoized: many slots read it. This is what lets the second parse above stop at
+  the `E`.
+- `Suf` is memoized, though one slot reads it: the slot comes after the argument `x` of
+  `g`, so where a `Suf` starts depends on where that `x` ends, and `g`s that start at
+  different positions can reach a `Suf` at the same one (the dialect `ParseGrowthReach`, in
+  the same file, has a slot of this shape: `C`, after `xs` in `dop`).
+
+The argument holds per memo key, which includes the precedence: a memoized category parsed
+at one position at two precedences parses its skipped categories once per precedence.
+Skipping the table changes how often a category is parsed, not what it returns.
+How many categories skip it depends on the dialect (in Core, mostly the categories of
+operator names, such as `UnaryArithInt`).
+`memoCategoriesExt` holds the names that `withCacheFn` uses (`memoName`), whose hashes are
 stored, so a lookup does not hash the category's strings.
-The memo table pays when two parse paths reach a category at the same position, as the
-alternatives of an ambiguous op do. A category whose one slot is fixed is reached only
-from that slot, at a position that the op's start determines; so it is parsed again only
-when its op is parsed again at the same start, and that op's category is memoized or, in
-turn, has one fixed slot. How many categories are of this kind depends on the dialect (in
-Core, the categories of operator names, such as `UnaryArithInt`), and for them the table
-only costs time and memory. Skipping it changes how often a category is parsed, not
-what it returns.
 -/
 def dynamicParser (cat : QualifiedIdent) : Parser :=
   let cacheName := memoName cat
@@ -1175,7 +1296,8 @@ def opSyntaxParser (ctx : ParsingContext)
         category,
         outerPrec := prec,
         isLeading := false,
-        parser := trailingNode n prec minLeftPrec p,
+        -- Field projection is only parsed when the dialect lexes it.
+        parser := trailingNode n prec minLeftPrec p (needsDotProjection := ident == q`Init.exprProj),
         -- The trailing loop can reach one position after left operands from several starts.
         slotCategories := (slotCategoriesOf argDecls args).map fun (cat, _) => (cat, false)
       }
@@ -1235,11 +1357,13 @@ def runCatParser (tokenTable : TokenTable)
                  (inputContext : InputContext)
                  (pos stopPos : String.Pos.Raw) (cat : QualifiedIdent)
                  (stringLiteralDecoder : Option StringLiteralDecoder := none)
-                 (memoCategories : Option (Std.HashSet Name) := none) :
+                 (memoCategories : Option (Std.HashSet Name) := none)
+                 (lexOptions : LexOptions := {}) :
                  Lean.Parser.ParserState :=
   let leanEnv := parserExt.modifyState leanEnv (fun _ => parsingTableMap)
   let leanEnv := memoCategoriesExt.modifyState leanEnv (fun _ => memoCategories)
   let leanEnv := stringLiteralDecoderExt.modifyState leanEnv (fun _ => stringLiteralDecoder)
+  let leanEnv := lexOptionsExt.modifyState leanEnv (fun _ => lexOptions)
   let pmc : ParserModuleContext := { env := leanEnv, options := {} }
   let leanParserState : Lean.Parser.ParserState := {
     pos      := pos

@@ -535,7 +535,8 @@ def memoCategoriesOf (dialect : String) : Lean.CoreM (Std.HashSet Lean.Name) := 
 
 -- The parser memoizes every category of the open dialects except those with at most one
 -- argument slot, which must be fixed: `E` and `Init.Expr` fill many; `Suf` fills one, after
--- the argument `x` of `g`; `W` fills one fixed slot, and `Command` none.
+-- the argument `x` of `g`; `W` fills one fixed slot, and `Command` none. `dynamicParser`'s
+-- doc comment walks through the decisions for `E`, `W` and `Suf`.
 /-- info: [true, true, false, true, false] -/
 #guard_msgs in
 #eval do
@@ -648,7 +649,7 @@ op s (x : S) : Command => "s " x ";";
 -- A category with one slot after another argument (`C`, after `xs` in `dop`) is reached
 -- from several starts of its op at one position: in `top a1 a2 … an : { 1 2 … n } !…!`,
 -- `M` tries `mD` at each `ak`, and each `D` reaches `C` at the same `{`. So `C` is
--- memoized, and parsing costs no more allocations than with every category memoized.
+-- memoized, and parsing allocates less than twice as much as with every category memoized.
 #dialect
 dialect ParseGrowthReach;
 category Ids;

@@ -6,6 +6,7 @@
 module
 
 meta import StrataDDM.Integration.Lean
+meta import StrataDDMTest.Util.ElabText
 
 open StrataDDM
 meta section
@@ -94,6 +95,38 @@ info: "program FCR;\nvar x : int;check x : int;var |check| : int;check |check| :
 
 -- Without the program's global context, its declared names are unknown to the shared context.
 #guard formatWith shared fixtures[3]! != formatWith (fixtures[3]!.formatContext opts) fixtures[3]!
+
+#dialect
+dialect FCRDot;
+import FCR;
+dialect_option dotProjection on;
+#end
+
+def dotFixture : Program :=
+  (#strata
+  program FCRDot;
+  var |a.b| : int;
+  check |a.b| : int;
+  #end).program
+
+/-- A shared context built from dialects one of which lexes field projection. -/
+def sharedDot : FormatContext :=
+  FormatContext.ofDialects dotFixture.dialects {} opts
+
+#guard formatWith (sharedDot.withGlobalContext dotFixture.globalContext) dotFixture
+  == formatWith (dotFixture.formatContext opts) dotFixture
+
+-- The shared context pipe-delimits the dotted name, so the output parses back.
+/--
+info: "program FCRDot;\nvar |a.b| : int;check |a.b| : int;"
+-/
+#guard_msgs in
+#eval formatWith (sharedDot.withGlobalContext dotFixture.globalContext) dotFixture
+
+/-- info: true -/
+#guard_msgs in
+#eval Test.elabsTo (formatWith (sharedDot.withGlobalContext dotFixture.globalContext) dotFixture)
+  dotFixture
 
 end StrataDDM.FormatContextReuse.Tests
 

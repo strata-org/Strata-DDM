@@ -6,6 +6,7 @@
 module
 
 public meta import Lean.Elab.Command
+public meta import Lean.Meta.Eqns -- shake: keep (mapAnn equations)
 import Lean.Parser.Command
 
 public import      StrataDDM.BuiltinDialects.Init -- shake: keep (Generated code uses Init types)
@@ -15,6 +16,8 @@ public import      StrataDDM.HNF  -- shake: keep (Generated ofAst uses ExprF.hnf
 public meta import StrataDDM.Integration.Categories -- shake: keep (shake bug)
 public meta import StrataDDM.Integration.Lean.Env
 public meta import StrataDDM.Integration.Lean.GenTrace  -- shake: keep (trace option)
+public meta import StrataDDM.Integration.Lean.GenOptions  -- shake: keep (generator options)
+public import      StrataDDM.Integration.Lean.EraseAnnSupport -- shake: keep (Generated mapAnn uses strata_gen_decreasing)
 public import      StrataDDM.Integration.Lean.OfAstM -- shake: keep (Generated ofAst combinators)
 public meta import StrataDDM.Integration.Lean.OfAstM -- shake: keep
 public meta import StrataDDM.Util.Graph.Tarjan -- shake: keep (shake bug)
@@ -1123,6 +1126,176 @@ def generateToAstFunction (cat : QualifiedIdent)
       ($(mkCanIdent src v) : $catTerm) : $astType :=
       match $(mkIdentFrom src v):ident with $cases:matchAlt*)
 
+/-!
+## Mapping annotations
+
+With `set_option StrataDDM.gen.eraseAnn true`, each category `T` also gets `T.mapAnn {α β} (f : α → β) : T α → T β`,
+which applies `f` to every annotation (a constructor's `ann` argument and the `ann` of every `Ann`) and keeps
+everything else, and `T.erase : T α → T Unit`, `mapAnn` forgetting every annotation.
+
+Both are `@[expose]`d, so an importing module can unfold them. In a group that does not recurse, `mapAnn` is a plain
+`match`, so it reduces by `rfl`, in the defining module and in an importing one. In a recursive group it recurses
+through `Option.attach` and `Array.attach` and is defined by well-founded recursion on `sizeOf`, so it is irreducible:
+`rfl` does not unfold it (and `decide` does not apply: the types have no `DecidableEq`), but `simp [T.mapAnn]` and
+`unfold` rewrite with its equations, and `#eval` runs it. In an importing module, Lean does not know that `T.mapAnn`
+is recursive, so `simp [T.mapAnn]` there only unfolds it to `WellFounded.fix` and gets stuck. Its equations, one per constructor (`T.mapAnn.eq_1`, `T.mapAnn.eq_2`, ...), are
+therefore derived in the defining module, so that an importing module can rewrite with them:
+`simp [T.mapAnn.eq_1, T.mapAnn.eq_2]`, or `rw [T.mapAnn.eq_def]`.
+
+If the name `T.mapAnn` (or `T.erase`) is already taken, for example by a constructor of `T` named `mapAnn`, the
+function takes the first free name among `mapAnn_1`, `mapAnn_2`, ... instead.
+-/
+
+/-- The identifier of `cat`'s function `base`, or of `base_1`, `base_2`, ... if `base` is already declared in
+`cat`'s namespace (for example, as a constructor) or is in `taken`. Returns the resolved name too. -/
+def freshCategoryOpIdent (cat : QualifiedIdent) (base : String) (taken : Std.HashSet Name) :
+    GenM (Ident × Name) := do
+  let catName ← getCategoryScopedName cat
+  let env ← getEnv
+  let ns := (← getCurrNamespace)
+  let mut i := 0
+  repeat
+    let n : Name := .mkSimple (if i = 0 then base else s!"{base}_{i}")
+    let resolved ← resolveScopedName (catName ++ n)
+    -- A public and a private declaration cannot share a name, so check both.
+    let full := ns ++ catName ++ n
+    let declared := env.contains full || env.contains (Lean.mkPrivateName env full)
+    if !declared && !taken.contains resolved then
+      return (← getCategoryOpIdent cat n, resolved)
+    i := i + 1
+  unreachable!
+
+/-- The name of the `mapAnn` function of each category generated so far. -/
+abbrev MapAnnNames := Std.HashMap QualifiedIdent Ident
+
+/-- The `mapAnn` function of `cat`, which `names` must hold. -/
+def mapAnnIdentM (names : MapAnnNames) (cat : QualifiedIdent) : GenM Ident := do
+  let some m := names[cat]?
+    | throwError "#strata_gen: no mapAnn function for {cat.fullName}"
+  return m
+
+/--
+Generates, for an argument of category `cat`, a pattern that destructures it and a term that rebuilds it with `f`
+applied to every annotation. `Ann` wrappers are destructured in the pattern, and options and arrays are mapped with
+`attach`, so that `strata_gen_decreasing` can show each recursive call is on a smaller term.
+-/
+partial def mapAnnArg (names : MapAnnNames) (f : Term) (cat : SyntaxCat) (addAnn : Bool) :
+    GenM (Term × Term) := do
+  let src := (←read).src
+  let wrap (inner : GenM (Term × Term)) : GenM (Term × Term) := do
+    if addAnn then
+      let a ← genFreshLeanName "a"
+      let (p, r) ← inner
+      return (← `(⟨$(mkCanIdent src a), $p⟩), ← `(⟨$f $(mkIdentFrom src a), $r⟩))
+    else
+      inner
+  if cat.name ∈ declaredCategories then
+    wrap do
+      let x ← genFreshLeanName "x"
+      return (mkCanIdent src x, mkIdentFrom src x)
+  else if cat.name == q`Init.Option || (SepFormat.fromCategoryName? cat.name).isSome then
+    wrap do
+      unless cat.args.size = 1 do
+        throwError "mapAnn: expected one argument of {cat.name.fullName}, got {cat.args.size}"
+      let x ← genFreshLeanName "x"
+      let (pe, re) ← mapAnnArg names f cat.args[0]! true
+      let rhs ← `(($(mkIdentFrom src x)).attach.map fun ⟨$pe, _⟩ => $re)
+      return (mkCanIdent src x, rhs)
+  else
+    let x ← genFreshLeanName "x"
+    let m ← mapAnnIdentM names cat.name
+    return (mkCanIdent src x, ← `($m $f $(mkIdentFrom src x)))
+
+/--
+Generates `T.mapAnn {α β} (f : α → β) : T α → T β` for a category. It is total: when the category's group is
+recursive, it is defined by well-founded recursion on `sizeOf`.
+-/
+def generateMapAnnFunction (names : MapAnnNames) (cat : QualifiedIdent) (ops : Array DefaultCtor)
+    (recursive : Bool) : GenM Command := do
+  let src := (←read).src
+  let α := localIdent "α"
+  let β := localIdent "β"
+  let catα ← getCategoryTerm cat α
+  let catβ ← getCategoryTerm cat β
+  let fN ← genFreshLeanName "f"
+  let f : Term := mkIdentFrom src fN
+  let builtins : Array MatchAlt ←
+    match cat with
+    | q`Init.TypeP => do
+      let typeC ← getCategoryOpIdent cat `type
+      let exprC ← getCategoryOpIdent cat `expr
+      let a ← genFreshLeanName "a"
+      let t ← genFreshLeanName "tp"
+      let typeMap ← mapAnnIdentM names q`Init.Type
+      pure #[
+        ← `(matchAltExpr| | $typeC $(mkCanIdent src a) => $typeC ($f $(mkIdentFrom src a))),
+        ← `(matchAltExpr| | $exprC $(mkCanIdent src t) => $exprC ($typeMap $f $(mkIdentFrom src t)))
+      ]
+    | _ => pure #[]
+  let alts ← ops.mapM fun op => do
+    let ctor ← getCategoryOpIdent cat op.leanName
+    let annN ← genFreshLeanName "ann"
+    let prs ← op.argDecls.mapM fun a => mapAnnArg names f a.cat a.addAnn
+    let pat ← `($ctor $(mkCanIdent src annN) $(prs.map (·.1)):term*)
+    let rhs ← `($ctor ($f $(mkIdentFrom src annN)) $(prs.map (·.2)):term*)
+    `(matchAltExpr| | $pat => $rhs)
+  let cases := builtins ++ alts
+  let m ← mapAnnIdentM names cat
+  trace[StrataDDM.generator] "Generating {m}"
+  let v ← genFreshLeanName "v"
+  if recursive then
+    `(@[expose] def $m {$α $β : Type} ($(mkCanIdent src fN) : $α → $β) ($(mkCanIdent src v) : $catα) : $catβ :=
+        match $(mkIdentFrom src v):ident with $cases:matchAlt*
+      termination_by sizeOf $(mkIdentFrom src v)
+      decreasing_by all_goals strata_gen_decreasing)
+  else
+    `(@[expose] def $m {$α $β : Type} ($(mkCanIdent src fN) : $α → $β) ($(mkCanIdent src v) : $catα) : $catβ :=
+        match $(mkIdentFrom src v):ident with $cases:matchAlt*)
+
+/-- Generates `T.erase : T α → T Unit`, `mapAnn` forgetting every annotation, named `e`. -/
+def generateEraseFunction (names : MapAnnNames) (cat : QualifiedIdent) (e : Ident) : GenM Command := do
+  let α := localIdent "α"
+  let catα ← getCategoryTerm cat α
+  let catUnit ← getCategoryTerm cat (mkRootIdent ``Unit)
+  let m ← mapAnnIdentM names cat
+  `(@[expose] def $e {$α : Type} (v : $catα) : $catUnit := $m (fun _ => ()) v)
+
+/-- Whether some constructor of a group refers to a category of the group, so its `mapAnn` functions recurse. -/
+def groupIsRecursive (group : Array (QualifiedIdent × Array DefaultCtor)) : Bool :=
+  let cats : Std.HashSet QualifiedIdent := .ofArray (group.map (·.fst))
+  group.any fun (cat, ops) =>
+    (cat == q`Init.TypeP && cats.contains q`Init.Type) ||
+    ops.any fun op => op.argDecls.any fun a =>
+      a.cat.foldOverAtomicCategories (init := false) fun b q => b || cats.contains q
+
+/-- `mapAnn` and `erase` for a group of categories, given the `mapAnn` names of earlier groups. Returns `names` with
+this group's `mapAnn` names added. -/
+def generateMapAnn (names : MapAnnNames) (group : Array (QualifiedIdent × Array DefaultCtor)) :
+    GenM MapAnnNames := do
+  let mut names := names
+  let mut taken : Std.HashSet Name := {}
+  let mut mapAnnDecls : Array Name := #[]
+  for (cat, _) in group do
+    let (m, n) ← freshCategoryOpIdent cat "mapAnn" taken
+    names := names.insert cat m
+    taken := taken.insert n
+    mapAnnDecls := mapAnnDecls.push n
+  let mut erases : Array Ident := #[]
+  for (cat, _) in group do
+    let (e, n) ← freshCategoryOpIdent cat "erase" taken
+    erases := erases.push e
+    taken := taken.insert n
+  let recursive := groupIsRecursive group
+  let mapAnnDefs ← group.mapM fun (cat, ctors) => generateMapAnnFunction names cat ctors recursive
+  runCmd <| elabCommands mapAnnDefs
+  if recursive then
+    -- An importing module does not see that a definition is recursive, so it would derive only an unfolding
+    -- equation `T.mapAnn.eq_1`. Deriving the equations here, one per constructor, exports them.
+    runCmd <| Lean.Elab.Command.liftTermElabM <| mapAnnDecls.forM fun n => discard <| Lean.Meta.getEqnsFor? n
+  for h : i in [:group.size] do
+    runCmd <| elabCommands #[← generateEraseFunction names group[i].1 erases[i]!]
+  return names
+
 mutual
 
 /-- Generates `ofAst` parsing code for an argument, always annotated. -/
@@ -1606,6 +1779,7 @@ def generateCategoryCode
   let mut inhabitedCats : InhabitedSet :=
     Std.HashSet.ofArray
       declaredCategories.keysArray
+  let mut mapAnnNames : MapAnnNames := {}
   for allCtors in orderedSyncatGroups categories do
     let s ←
       withTraceNode `StrataDDM.generator (fun _ =>
@@ -1641,8 +1815,15 @@ def generateCategoryCode
             (cmds.forM elabCommand : CommandElabM Unit)
             pure d
           runCmd <| elabCommands ofAstDefs
-        pure inhabitedCats
-    inhabitedCats := s
+        let mapAnnNames ←
+          if StrataDDM.gen.eraseAnn.get (← getOptions) then
+            profileitM Lean.Exception s!"Generating mapAnn {cats}" (← getOptions) do
+              generateMapAnn mapAnnNames allCtors
+          else
+            pure mapAnnNames
+        pure (inhabitedCats, mapAnnNames)
+    inhabitedCats := s.1
+    mapAnnNames := s.2
 
 /--
 Runs a code generator computation with the appropriate context, including
@@ -1673,7 +1854,8 @@ def runGenerator {α} (src : Lean.Syntax) (pref : String)
 `#strata_gen ident` generates an AST for the dialect `ident`.
 
 This includes functions for converting from the standard AST to the generated AST
-and back.
+and back. With `set_option StrataDDM.gen.eraseAnn true`, it also generates `T.mapAnn` and
+`T.erase` for every category type `T`.
 -/
 syntax (name := strataGenCmd) "#strata_gen" ident : command -- declare the syntax
 

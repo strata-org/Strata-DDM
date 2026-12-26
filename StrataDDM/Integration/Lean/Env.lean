@@ -23,6 +23,8 @@ public structure PersistentDialect where
   -- one module reverts to the `typecheck := true` default when imported into
   -- another.
   typecheck : Bool := true
+  -- Whether the dialect lexes field projection (`dialect_option dotProjection on;`).
+  dotProjection : Bool := false
 
 namespace PersistentDialect
 
@@ -32,9 +34,10 @@ public def ofDialect (leanName : Name) (d : Dialect) : PersistentDialect where
   imports := d.imports
   declarations := d.declarations
   typecheck := d.typecheck
+  dotProjection := d.dotProjection
 
 public def dialect (pd : PersistentDialect) : Dialect :=
-  { Dialect.ofArray pd.name pd.imports pd.declarations with typecheck := pd.typecheck }
+  Dialect.ofArray pd.name pd.imports pd.declarations pd.typecheck pd.dotProjection
 
 end PersistentDialect
 

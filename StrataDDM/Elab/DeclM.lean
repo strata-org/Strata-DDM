@@ -101,6 +101,8 @@ structure DeclContext where
   missingImport : Bool
   /-- When false, type inference and unification are skipped during elaboration. -/
   typecheck : Bool := true
+  /-- Lexer settings for parsing commands. -/
+  lexOptions : Parser.LexOptions := {}
 
 namespace DeclContext
 

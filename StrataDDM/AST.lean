@@ -928,11 +928,9 @@ structure ConstructorInfo where
 /--
 Build a TypeExpr reference to the datatype with type parameters, using
 `.fvar` for the datatype's GlobalContext index and `.tvar` for type parameters.
-The arguments are in the order a written type application has them: last
-parameter first.
 -/
 def mkDatatypeTypeRef (ann : SourceRange) (datatypeIndex : FreeVarIndex) (typeParams : Array String) : TypeExpr :=
-  let typeArgs := typeParams.reverse.map fun name => TypeExprF.tvar ann name
+  let typeArgs := typeParams.map fun name => TypeExprF.tvar ann name
   TypeExprF.fvar ann datatypeIndex typeArgs
 
 /--
@@ -1387,6 +1385,17 @@ structure Dialect where
   declarations : Array Decl := #[]
   /-- When false, type inference and unification are skipped during elaboration. -/
   typecheck : Bool := true
+  /--
+  When true, text read with this as its primary dialect lexes a single `.` between
+  names as its own token, so `a.b` is the projection of field `b` from `a`. It is not
+  inherited: a dialect that imports this one lexes `a.b` as one name unless it sets the
+  option itself. See `DialectMap.lexesDotProjection`. With it, a rule that puts a literal `"."`
+  directly after an expression, as `"dot " a "." l`, cannot read `dot x.l`, nor its own printed
+  form, as `x.l` is a projection; such a rule needs a space before the `.`, as `a " . " l`.
+  Likewise a `.` quantifier separator needs a space before it, as in `∃ (x : int) . P`, since
+  `(x : int).P` is a projection.
+  -/
+  dotProjection : Bool := false
   cache : Std.HashMap String Decl :=
     declarations.foldl (init := {}) fun m d => m.insert d.name d
 
@@ -1402,6 +1411,8 @@ instance : BEq Dialect where
   beq x y := x.name = y.name
     && x.imports = y.imports
     && x.declarations == y.declarations
+    && x.typecheck == y.typecheck
+    && x.dotProjection == y.dotProjection
 
 def syncats (d : Dialect) : Collection SynCatDecl where
   declarations := d.declarations
@@ -1448,11 +1459,13 @@ def ofArray
     (importDialects : Array DialectName)
     (a : Array Decl)
     (typecheck : Bool := true)
+    (dotProjection : Bool := false)
     : Dialect where
   name := name
   imports := importDialects
   declarations := a
   typecheck := typecheck
+  dotProjection := dotProjection
   cache := a.foldl (fun m d => m.insert d.name d) {}
 
 def addDecl (d : Dialect) (decl : Decl) : Dialect :=
@@ -1681,6 +1694,22 @@ def lookupOpDecl (dialects : DialectMap) (opName : QualifiedIdent) : Option OpDe
   match dialects[opName.dialect]? with
   | none => none
   | some dialect => dialect.ops[opName.name]?
+
+/--
+Whether text read with `name` as its primary dialect lexes field projection: a program in
+`name`, or a category of `name` parsed with `Elab.parseCategoryFromDialect`. Only the dialect's
+own `dotProjection` counts, not that of the dialects it imports.
+-/
+def lexesDotProjection (dm : DialectMap) (name : DialectName) : Bool :=
+  dm[name]?.any (·.dotProjection)
+
+/--
+Whether text over the dialects of `dm` may be read with field projection lexed, by a reader
+whose primary dialect is one of them. A printer quotes dotted names when it holds, since
+quoting a name that is not split is harmless.
+-/
+def mayLexDotProjection (dm : DialectMap) : Bool :=
+  dm.toList.any (dm.lexesDotProjection ·.name)
 
 end DialectMap
 

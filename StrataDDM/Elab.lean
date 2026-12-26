@@ -60,10 +60,26 @@ private def quantifierSepStep (quantifiers : List Char) :
   | .sawColon, ':' => (false, .outside)
   | .sawColon, _ => (false, .inBinder)
 
-private def canonicalizeQuantifierSeps (quantifiers : List Char) (src : String) : String :=
-  (src.foldl (init := ("", QuantifierSepState.outside)) fun (acc, state) ch =>
-    let (sep, state) := quantifierSepStep quantifiers state ch
-    (if sep then acc ++ "::" else acc.push ch, state)).fst
+/--
+Canonicalizes the separators of `src`. With `dotProjection`, a `.` directly after a non-space
+character and directly before a field name is a projection, as in `∀ i < s.len . P` or
+`∃ (x : int).P`, and a `.` next to another `.` is part of a name, as in `R..len`; neither is a
+separator.
+-/
+private def canonicalizeQuantifierSeps (quantifiers : List Char) (dotProjection : Bool)
+    (src : String) : String :=
+  go src.toList ' ' .outside ""
+where
+  go : List Char → Char → QuantifierSepState → String → String
+  | [], _, _, acc => acc
+  | ch :: rest, prev, state, acc =>
+    let (sep, state) :=
+      let next := rest.headD ' '
+      if dotProjection && ch == '.' && (prev == '.' || next == '.'
+          || !prev.isWhitespace && Parser.canBeginFieldName next)
+      then (false, state)
+      else quantifierSepStep quantifiers state ch
+    go rest ch state (if sep then acc ++ "::" else acc.push ch)
 
 /--
 The quantifier characters of `src` that occur in a token of `tokens`, as `∃` in `∃!`. Elsewhere
@@ -84,13 +100,14 @@ starting outside a binder, with the `.` after each quantifier of `parsedQuantifi
 token table of `s` canonicalized to `::`. The text around it, such as a header already read, stays
 as written, so positions up to the first rewrite are the same in both.
 -/
-private def quantifierSepInput (s : DeclState) (input : InputContext)
-    (startPos stopPos : String.Pos.Raw) : InputContext × String.Pos.Raw :=
+private def quantifierSepInput (s : DeclState) (lexOptions : Parser.LexOptions)
+    (input : InputContext) (startPos stopPos : String.Pos.Raw) : InputContext × String.Pos.Raw :=
   let src := input.inputString
   match parsedQuantifiers s.tokenTable src with
   | [] => (input, stopPos)
   | qs =>
-    let body := canonicalizeQuantifierSeps qs (String.Pos.Raw.extract src startPos stopPos)
+    let body := canonicalizeQuantifierSeps qs lexOptions.dotProjection
+      (String.Pos.Raw.extract src startPos stopPos)
     let text := String.Pos.Raw.extract src 0 startPos ++ body ++
       String.Pos.Raw.extract src stopPos src.rawEndPos
     (Parser.stringInputContext (System.FilePath.mk input.fileName) text, startPos + body)
@@ -171,12 +188,14 @@ private def elabProgramCommands
     : Except (Array Message) Program := do
   let d := loader.dialects[dialect]
   let s := DeclState.initDeclState.openLoadedDialect! loader d
+  let lexOptions : Parser.LexOptions :=
+    { dotProjection := loader.dialects.lexesDotProjection dialect }
   let (inputContext, stopPos) :=
-    if quantifierSeps then quantifierSepInput s inputContext startPos stopPos
+    if quantifierSeps then quantifierSepInput s lexOptions inputContext startPos stopPos
     else (inputContext, stopPos)
   let s := { s with pos := startPos }
   let ctx : DeclContext := { inputContext, stopPos, loader := loader, missingImport := false,
-                             typecheck := d.typecheck }
+                             typecheck := d.typecheck, lexOptions }
   let (cmds, s) := runCommand leanEnv #[] stopPos ctx s
   if s.errors.isEmpty then
     let openDialects := loader.dialects.importedDialects dialect known
@@ -536,12 +555,17 @@ category (e.g. `q\`SMTResponse.GetValueResponse`) rather than parsing a
 full program of `Command`s. This avoids ambiguity issues that arise when
 multiple categories share the same surface syntax.
 
+By default `.` is lexed for field projection when the dialect that declares `cat` sets
+`dotProjection` (see `DialectMap.lexesDotProjection`), whichever other dialects are loaded.
+
 Returns the elaborated `Operation` on success.
 -/
 def parseCategoryFromDialect
     (dialects : LoadedDialects) (cat : QualifiedIdent) (input : InputContext)
     (startPos : String.Pos.Raw := 0)
     (stopPos : String.Pos.Raw := input.endPos)
+    (lexOptions : Parser.LexOptions :=
+      { dotProjection := dialects.dialects.lexesDotProjection cat.dialect })
     : IO Operation := do
   let leanEnv ← Lean.mkEmptyEnvironment 0
   -- Open dialects using the same pattern as elabProgramCommands: start from
@@ -550,11 +574,12 @@ def parseCategoryFromDialect
   let s := DeclState.initDeclState
   let s := dialects.dialects.toList.foldl (init := s) fun s d =>
     DeclState.ensureLoaded! s dialects d.name
-  let (input, stopPos) := quantifierSepInput s input startPos stopPos
+  let (input, stopPos) := quantifierSepInput s lexOptions input startPos stopPos
   -- Run the category-level parser
   let ps := Parser.runCatParser s.tokenTable s.parserMap leanEnv input startPos stopPos cat
     (stringLiteralDecoder := dialects.stringLiteralDecoder)
     (memoCategories := some s.memoCategories)
+    (lexOptions := lexOptions)
   if ps.hasError then
     let errMsg ← ps.allErrors.foldlM (init := "Parse errors:\n") fun msg (pos, stk, err) =>
       let m := Lean.mkErrorMessage input pos stk err

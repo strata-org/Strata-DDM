@@ -24,6 +24,7 @@ def primitiveCategories : Std.HashSet QualifiedIdent := Std.HashSet.ofList [
 def forbiddenCategories : Std.HashSet QualifiedIdent := Std.HashSet.ofList [
   q`Init.TypeExpr,
   q`Init.BindingType,
+  q`Init.ProjFieldName,
   q`StrataDDL.Binding
 ]
 

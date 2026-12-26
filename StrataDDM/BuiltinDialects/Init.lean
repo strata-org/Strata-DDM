@@ -27,6 +27,7 @@ def SyntaxCat.mkSemicolonSepBy (c:SyntaxCat) : SyntaxCat := { ann := .none, name
 /-- Primitive atomic categories, `Bool`, and the separated-list categories. -/
 private def initPrimitiveCats : BuiltinM Unit := do
   declareAtomicCat q`Init.Ident
+  declareAtomicCat q`Init.ProjFieldName
   declareAtomicCat q`Init.Num
   declareAtomicCat q`Init.ByteArray
   declareAtomicCat q`Init.Decimal
@@ -173,6 +174,16 @@ private def initTypeAndExprCats : BuiltinM Unit := do
     ],
     category := Expr,
     syntaxDef := .ofList [.ident 0 0, .str "(", .ident 1 0, .str ")"]
+  }
+  -- Field projection `e.f`, parsed only for dialects with `dotProjection` on.
+  declareOp {
+    name := "exprProj",
+    argDecls := .ofArray #[
+      { ident := "value", kind := .cat (.atom .none Expr) },
+      { ident := "field", kind := .cat (.atom .none q`Init.ProjFieldName) }
+    ],
+    category := Expr,
+    syntaxDef := .ofList (prec := maxPrec + 1) [.ident 0 maxPrec, .str ".", .ident 1 0]
   }
 
 /-- The `MetadataArg` category and its base operators. -/

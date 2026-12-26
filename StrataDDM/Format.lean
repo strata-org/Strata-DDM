@@ -38,6 +38,25 @@ Names containing `'` (e.g. Lean's `v'`) will be pipe-quoted instead.
   c.isAlphanum || c == '_' || c == '.' || c == '?' || c == '!' || c == '@' || c == '$'
 
 /--
+Whether a `.` between `prev` and `next` ends a name when a dialect lexes field
+projection (`dialect_option dotProjection on`): it is a single `.` followed by a
+character that can begin a name.
+-/
+def isProjectionDot (prev next : Char) : Bool :=
+  prev != '.' && next != '.' && isIdBegin next
+
+/--
+Whether `s` contains a `.` that `isProjectionDot` splits at, or ends in a single `.`, which
+the lexer splits at when `|` or `«` follows.
+-/
+def hasProjectionDot (s : String) : Bool :=
+  let cs := s.toList
+  (cs.zip (cs.drop 1) |>.zip (cs.drop 2)).any (fun ((p, d), n) => d == '.' && isProjectionDot p n)
+    || match cs.reverse with
+       | '.' :: p :: _ => p != '.'
+       | _ => false
+
+/--
 Check if a string needs pipe delimiters when formatted as an identifier.
 Returns true if the string contains special characters, spaces, or starts with a digit.
 -/
@@ -75,8 +94,9 @@ as a token or as part of one.
 Strips Lean's «» notation if present.
 Follows SMT-LIB 2.6 specification for quoted symbols.
 -/
-private def formatIdent (s : String) (keywords : Keywords := {}) : Format :=
-  if needsPipeDelimiters s || keywords.unreadable s then
+private def formatIdent (s : String) (keywords : Keywords := {}) (dotProjection : Bool := false) :
+    Format :=
+  if needsPipeDelimiters s || keywords.unreadable s || (dotProjection && hasProjectionDot s) then
     Format.text ("|" ++ escapePipeIdent s ++ "|")
   else
     Format.text s
@@ -289,6 +309,10 @@ structure FormatContext where
       `@[<mode>]` on its `ArgDecl`), if any. Lower precedence than an explicit
       `opts.formatModes` entry. -/
   private argFormatMode : Option FormatMode := none
+  /-- Whether the text may be read with field projection lexed (see
+      `DialectMap.mayLexDotProjection`), so that names with a `.` that `isProjectionDot` splits
+      at are pipe-delimited. -/
+  private dotProjection : Bool := false
 
 namespace FormatContext
 
@@ -305,11 +329,16 @@ def withArgFormatMode (ctx : FormatContext) (mode : Option FormatMode) : FormatC
 
 /-- Set the global context, keeping everything else. A printer that formats many programs with
 the same dialects can build its context once with `ofDialects`, which collects the dialects'
-keywords when `quoteKeywords` is set, and only replace the global context for each program.
+keywords when `quoteKeywords` is set and whether any of them may lex field projection, and only
+replace the global context for each program.
 Use it only for programs over the dialects `ctx` was built from: nothing checks this, and a
 context built from other dialects would quote names by the wrong keywords. -/
 def withGlobalContext (ctx : FormatContext) (globalContext : GlobalContext) : FormatContext :=
   { ctx with globalContext }
+
+/-- Set whether names are printed for a dialect that lexes field projection. -/
+def withDotProjection (ctx : FormatContext) (dotProjection : Bool) : FormatContext :=
+  { ctx with dotProjection }
 
 private def fvarName (ctx : FormatContext) (idx : FreeVarIndex) : String :=
   if let some name := ctx.globalContext.nameOf? idx then
@@ -329,6 +358,7 @@ protected def ofDialects (dialects : DialectMap) (globalContext : GlobalContext 
     some op
   globalContext := globalContext
   keywords := if opts.quoteKeywords then dialects.keywords else {}
+  dotProjection := dialects.mayLexDotProjection
 
 /-- A context built from the dialects and given a global context is the context built from the
 dialects with that global context: only the global context depends on the program.  It is stated
@@ -415,14 +445,15 @@ private protected def nil : StrataFormat := fun _ _ => .atom .nil
     characters (e.g. `#` in monomorphized names) are pipe-quoted so the
     output re-parses correctly. -/
 private protected def fvar (fvarIdx : Nat) : StrataFormat := fun c _ =>
-  .atom (formatIdent (c.fvarName fvarIdx) c.keywords)
+  .atom (formatIdent (c.fvarName fvarIdx) c.keywords c.dotProjection)
 
 /-- Pretty print a bound variable with the given deBruijn index -/
-private protected def lvlVar (lvl : Nat) : StrataFormat := fun _ s => .atom (formatIdent (s.lvlVarName lvl))
+private protected def lvlVar (lvl : Nat) : StrataFormat := fun c s =>
+  .atom (formatIdent (s.lvlVarName lvl) (dotProjection := c.dotProjection))
 
 /-- Pretty print a bound variable with the given deBruijn index -/
 private protected def bvar (idx : Nat) : StrataFormat := fun c s =>
-  .atom (formatIdent (s.bvarName idx) c.keywords)
+  .atom (formatIdent (s.bvarName idx) c.keywords c.dotProjection)
 
 /--
 Join together elements in list with no separator between adjacent elements.
@@ -547,12 +578,12 @@ private partial def firstText? : Format → Option String
   | .append a b => (firstText? a).orElse fun _ => firstText? b
   | _ => none
 
-/-- The last character `f` renders, `' '` for a line break, or `none` if it renders nothing. -/
-private partial def lastChar? : Format → Option Char
-  | .text s => s.back?
-  | .line => some ' '
-  | .nest _ f | .group f _ | .tag _ f => lastChar? f
-  | .append a b => (lastChar? b).orElse fun _ => lastChar? a
+/-- The last text `f` renders, `" "` for a line break, or `none` if it renders nothing. -/
+private partial def lastText? : Format → Option String
+  | .text s => if s.isEmpty then none else some s
+  | .line => some " "
+  | .nest _ f | .group f _ | .tag _ f => lastText? f
+  | .append a b => (lastText? b).orElse fun _ => lastText? a
   | _ => none
 
 /-- Whether the lexer reads `c` as part of a name (`Parser.strataIsIdRest`, which this module
@@ -560,22 +591,36 @@ cannot import): written right before a string literal, such a character joins th
 to the name, or the name to the literal. -/
 private def joinsName (c : Char) : Bool := isIdContinue c || c == '\''
 
+/-- Whether `t` ends with a token that begins with `.` and ends with a name character, such as
+`.field`: with `dotProjection`, a name printed right after it would read back as a projection. -/
+private def endsInDotWord (t : String) : Bool :=
+  match (t.toList.reverse.takeWhile joinsName).reverse with
+  | '.' :: c :: cs => (c :: cs).getLast! != '.'
+  | _ => false
+
 /-- `fs` joined, with a space between a string literal and the name, number or other word printed
 right before it, which would otherwise read back as one token: `x` and `cp"e"` as the name `xcp`
-and an unprefixed literal, `u8` and `"a"` as one prefixed literal. `last` is the last character
-printed before `fs`; atoms that print nothing, such as an absent option, are looked through. -/
-private def joinAtoms (fs : List Format) (last : Option Char := none) : Format :=
+and an unprefixed literal, `u8` and `"a"` as one prefixed literal. With `dotProjection`, there is
+also a space between a token such as `.field` and a name printed right after it (`endsInDotWord`).
+`last` is the last text printed before `fs`; atoms that print nothing, such as an absent option,
+are looked through. -/
+private def joinAtoms (dotProjection : Bool) (fs : List Format) (last : Option String := none) :
+    Format :=
   match fs with
   | [] => .nil
   | f :: rest =>
-    let sep := (last.map joinsName).getD false && ((firstText? f).map startsStringLit).getD false
-    let last := (lastChar? f).orElse fun _ => last
-    (if sep then Format.text " " ++ f else f) ++ joinAtoms rest last
+    let first := firstText? f
+    let sep := ((last.bind (·.back?)).map joinsName).getD false && (first.map startsStringLit).getD false
+      || dotProjection && (last.map endsInDotWord).getD false
+        && ((first.bind (·.front?)).map joinsName).getD false
+    let last := (lastText? f).orElse fun _ => last
+    (if sep then Format.text " " ++ f else f) ++ joinAtoms dotProjection rest last
 
 /--
 This pretty prints the argument an op atom has.
 -/
-private def SyntaxDefAtom.formatArgs (opts : FormatOptions) (args : Array PrecFormat) (stx : SyntaxDefAtom) : Format :=
+private def SyntaxDefAtom.formatArgs (opts : FormatOptions) (dotProjection : Bool)
+    (args : Array PrecFormat) (stx : SyntaxDefAtom) : Format :=
   match stx with
   | .ident lvl prec =>
     if h : lvl ≥ args.size then
@@ -588,17 +633,20 @@ private def SyntaxDefAtom.formatArgs (opts : FormatOptions) (args : Array PrecFo
         r
   | .str s => format s
   | .indent n f =>
-    let r := joinAtoms (f.attach.map (fun ⟨a, _⟩ => a.formatArgs opts args) |>.toList)
+    let r := joinAtoms dotProjection
+      (f.attach.map (fun ⟨a, _⟩ => a.formatArgs opts dotProjection args) |>.toList)
     .nest n r
 
-private def ppOp (opts : FormatOptions) (stx : SyntaxDef) (args : Array PrecFormat) : PrecFormat :=
+private def ppOp (opts : FormatOptions) (dotProjection : Bool) (stx : SyntaxDef)
+    (args : Array PrecFormat) : PrecFormat :=
   match stx with
   | .passthrough =>
     if h : args.size = 1 then
       args[0]
     else
       panic! "passthrough requires one argument"
-  | .std atoms prec => ⟨joinAtoms ((·.formatArgs opts args) <$> atoms).toList, prec⟩
+  | .std atoms prec =>
+    ⟨joinAtoms dotProjection ((·.formatArgs opts dotProjection args) <$> atoms).toList, prec⟩
 
 private abbrev FormatM := ReaderT FormatContext (StateM FormatState)
 
@@ -657,7 +705,7 @@ private partial def ExprF.mformatM (e : ExprF α) (rargs : Array (ArgF α)  := #
                         match formatArguments (← read) (← get) bindings ⟨fnArgs, bsize'⟩ with
                         | .ok r => pure r
                         | .error e => return panic! e -- nopanic:ok
-                  let fnFmt := ppOp (← read).opts op.syntaxDef (Prod.fst <$> argResults)
+                  let fnFmt := ppOp (← read).opts (← read).dotProjection op.syntaxDef (Prod.fst <$> argResults)
                   let extraFmts := (← extraArgs.mapM (·.mformatM)) |>.map (·.format)
                   let extraFmts := Format.joinSep extraFmts.toList f!", "
                   return .mk f!"({fnFmt.format})({extraFmts})" callPrec
@@ -668,7 +716,7 @@ private partial def ExprF.mformatM (e : ExprF α) (rargs : Array (ArgF α)  := #
               match formatArguments (← read) (← get) bindings ⟨args, bsize⟩ with
               | .ok r => pure r
               | .error e => return panic! e
-        pure <| ppOp (← read).opts op.syntaxDef (Prod.fst <$> argResults)
+        pure <| ppOp (← read).opts (← read).dotProjection op.syntaxDef (Prod.fst <$> argResults)
       | none => ppArgs f.fullName
   | .app _ f a => f.mformatM (rargs.push a)
 
@@ -677,7 +725,9 @@ private partial def ArgF.mformatM {α} : ArgF α → FormatM PrecFormat
 | .expr e => e.mformatM
 | .type e => pformat e
 | .cat e => pformat e
-| .ident _ x => return .atom (formatIdent x (← read).keywords)
+| .ident _ x => do
+  let c ← read
+  return .atom (formatIdent x c.keywords c.dotProjection)
 | .num _ x => pformat x
 | .decimal _ v => do
     let ctx ← read
@@ -698,7 +748,8 @@ private partial def ArgF.mformatM {α} : ArgF α → FormatM PrecFormat
 | .seq _ sep entries => do
   match sep with
   | .none =>
-    .atom <$> joinAtoms <$> (entries.toList.mapM fun a => return (← a.mformatM).format)
+    .atom <$> joinAtoms (← read).dotProjection <$>
+      (entries.toList.mapM fun a => return (← a.mformatM).format)
   | .comma =>
     if z : entries.size = 0 then
       pure (.atom .nil)
@@ -776,7 +827,7 @@ private partial def OperationF.mformatM (op : OperationF α) : FormatM PrecForma
           match formatArguments (← read) (← get) bindings args with
           | .ok r => pure r
           | .error e => return panic! e
-    let fmt := ppOp (← read).opts decl.syntaxDef (Prod.fst <$> argResults)
+    let fmt := ppOp (← read).opts (← read).dotProjection decl.syntaxDef (Prod.fst <$> argResults)
     match decl.metadata.resultLevel bindings.size with
     | .ok (some idx) =>
       if h : idx.val < argResults.size then
@@ -999,8 +1050,10 @@ Pretty print the dialect with the given name in the map.
 protected def format (dialects : DialectMap) (name : DialectName) (mem : name ∈ dialects) (opts : FormatOptions := {}) : Format :=
   let d := dialects[name]
   -- `quoteKeywords` quotes the names that the tokens of `dialects` make unreadable, but a dialect
-  -- definition is read with StrataDDL's tokens, so the option is off here.
+  -- definition is read with StrataDDL's tokens and lexer, so the option and dot projection are
+  -- off here.
   let c := FormatContext.ofDialects dialects {} { opts with quoteKeywords := false }
+    |>.withDotProjection false
   let imports := dialects.importedDialects name mem
   let s : FormatState := { openDialects := imports.toList.foldl (init := {}) fun s d => s.insert d.name }
   let f := f!"dialect {name};\n"
@@ -1008,7 +1061,9 @@ protected def format (dialects : DialectMap) (name : DialectName) (mem : name �
     if i = "Init" then
       f
     else
-      f!"{f}import {i}\n"
+      f!"{f}import {i};\n"
+  let f := if d.typecheck then f else f!"{f}dialect_option typecheck off;\n"
+  let f := if d.dotProjection then f!"{f}dialect_option dotProjection on;\n" else f
   d.declarations.foldl (init := f) fun f d => f ++ (mformat d c s).format
 
 end DialectMap
@@ -1024,7 +1079,7 @@ protected def formatState (p : Program) : FormatState where
 protected def format (p : Program) (opts : FormatOptions := {}) : Format :=
   let c := p.formatContext opts
   let s := p.formatState
-  joinAtoms <| f!"program {p.dialect};\n" ::
+  joinAtoms c.dotProjection <| f!"program {p.dialect};\n" ::
     p.commands.toList.map fun cmd => (mformat cmd c s).format
 
 protected def toString (p : Program) (opts : FormatOptions := {}) : String :=

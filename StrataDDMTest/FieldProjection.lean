@@ -11,12 +11,10 @@ meta import all StrataDDM.Ion
 /-!
 # Field projection resolution
 
-Tests for the `fieldProjection` datatype template scope, the field table it
-records in `GlobalContext`, and `resolveFieldProjection`.
-
-The resolution and error tests build expressions as ASTs and call
-`resolveFieldProjection` directly, because no syntax reaches the resolver yet;
-the change that adds the `e.f` syntax tests the same behavior through program text.
+Tests for the `fieldProjection` datatype template scope and the field table it
+records in `GlobalContext`. `FieldProjectionSyntax.lean` tests
+`resolveFieldProjection` through program text, except for the cases here, which
+call it directly.
 -/
 
 meta section
@@ -96,12 +94,14 @@ program TestFieldProj;
 datatype Inner { mkInner(b : int) };
 datatype Req { mkReq(a : Inner, keyId : string) };
 datatype Box (T : Type) { mkBox(v : T) };
+datatype Two (A : Type, B : Type) { mkTwo(fst : A, snd : B) };
 datatype Opt { Nothing(), Just(val : int) };
 datatype Enum { A(), B() };
 plain_datatype Plain { mkPlain(p : int) };
 const r : Req;
 const bx : Box Req;
 const bbx : Box (Box Inner);
+const t : Two Req Inner;
 const s : string;
 const pl : Plain;
 function mk(x : int) : Req;
@@ -114,7 +114,7 @@ and each entry names its accessor.
 -/
 
 -- Every `fieldProjection` datatype has an entry; `Plain` does not.
-/-- info: [("Box", ["v"]), ("Enum", []), ("Inner", ["b"]), ("Opt", ["val"]), ("Req", ["a", "keyId"])] -/
+/-- info: [("Box", ["v"]), ("Enum", []), ("Inner", ["b"]), ("Opt", ["val"]), ("Req", ["a", "keyId"]), ("Two", ["fst", "snd"])] -/
 #guard_msgs in
 #eval
   let gctx := fieldProjPgm.globalContext
@@ -131,10 +131,9 @@ and each entry names its accessor.
   let some p := (gctx.fieldsOf? req).bind (·["keyId"]?) | return false
   return gctx.nameOf? p.accessor == some "Req..keyId"
 
-/-! ## Resolution
+/-! ## Direct resolver calls
 
-Projections resolve to accessor applications with the field's type,
-instantiated with the datatype's type arguments.
+These cases can't be written in program text, so they call the resolver.
 -/
 
 /-- Formats `f` with the names in `tctx` in scope. -/
@@ -172,41 +171,6 @@ private def project (e : Expr) (fields : List String)
       return
   IO.println s!"{fmt tctx.globalContext tctx (mformat cur.1)} : {fmt tctx.globalContext tctx (mformat cur.2)}"
 
-/-- info: Req..keyId(r) : string -/
-#guard_msgs in #eval project (global "r") ["keyId"]
-
-/-- info: Inner..b(Req..a(r)) : int -/
-#guard_msgs in #eval project (global "r") ["a", "b"]
-
--- The field type is instantiated with the datatype's type arguments.
-/-- info: Req..keyId(Box..v(bx)) : string -/
-#guard_msgs in #eval project (global "bx") ["v", "keyId"]
-
-/-- info: Inner..b(Box..v(Box..v(bbx))) : int -/
-#guard_msgs in #eval project (global "bbx") ["v", "v", "b"]
-
--- A written accessor application: `Box..v`'s type parameter is matched
--- against the argument's type.
-/-- info: Req..keyId(Box..v(bx)) : string -/
-#guard_msgs in #eval project (.app default (global "Box..v") (.expr (global "bx"))) ["keyId"]
-
--- Projection from a function result.
-/-- info: Inner..b(Req..a(mk(1))) : int -/
-#guard_msgs in
-#eval
-  let one : Expr := .app default (.fn default q`TestFieldProj.intLit) (.num default 1)
-  project (.app default (global "mk") (.expr one)) ["a", "b"]
-
--- A dialect function whose type argument is a placeholder, as with
--- `typecheck off`: the type parameter is matched against the argument's type.
-/-- info: Req..keyId(old r) : string -/
-#guard_msgs in
-#eval
-  let oldR : Expr :=
-    .app default (.app default (.fn default q`TestFieldProj.old) (.type (.placeholder default)))
-      (.expr (global "r"))
-  project oldR ["keyId"]
-
 -- An explicit type argument is used as given.
 /-- info: Inner..b(old (Req..a(r))) : int -/
 #guard_msgs in
@@ -216,82 +180,6 @@ private def project (e : Expr) (fields : List String)
       (.expr (.app default (global "Req..a") (.expr (global "r"))))
   project oldA ["b"]
 
--- Partial accessors are allowed.
-/-- info: Opt..val(o) : int -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "o", kind := .expr (globalType "Opt") }
-  project (.bvar default 0) ["val"] tctx
-
--- Bound variables, with the innermost binding of a name.
-/-- info: Inner..b(r) : int -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "r", kind := .expr (globalType "Req") }
-    |>.push { ident := "r", kind := .expr (globalType "Inner") }
-  project (.bvar default 0) ["b"] tctx
-
-/-- info: Req..keyId(r) : string -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "r", kind := .expr (globalType "Req") }
-    |>.push { ident := "q", kind := .expr (globalType "Inner") }
-  project (.bvar default 1) ["keyId"] tctx
-
-/-! ## Resolution errors
-
-Each `FieldProjectionError`, as reported to the user.
--/
-
-/-- info: Req has no field missing -/
-#guard_msgs in #eval project (global "r") ["missing"]
-
-/-- info: Enum has no field x -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "en", kind := .expr (globalType "Enum") }
-  project (.bvar default 0) ["x"] tctx
-
-/-- info: e has type Enum -> int, which has no fields -/
-#guard_msgs in #eval project (global "Enum..isA") ["x"]
-
-/-- info: e has type string, which has no fields -/
-#guard_msgs in #eval project (global "r") ["keyId", "x"]
-
-/-- info: this dialect does not declare field projection for Plain -/
-#guard_msgs in #eval project (global "pl") ["p"]
-
-/-- info: e has type T, a type variable, so its fields are not known -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "T", kind := .tvar default "T" }
-    |>.push { ident := "x", kind := .expr (.tvar default "T") }
-  project (.bvar default 0) ["f"] tctx
-
-/-- info: e has type T, a type variable, so its fields are not known -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "T", kind := .type default [] none }
-    |>.push { ident := "x", kind := .expr (.bvar default 0) }
-  project (.bvar default 0) ["f"] tctx
-
--- The type parameter of `old` can't be determined from a placeholder argument.
-/-- info: cannot determine the type of e; apply the accessor for f directly -/
-#guard_msgs in
-#eval
-  let tctx := TypingContext.empty fieldProjPgm.globalContext
-    |>.push { ident := "x", kind := .expr (.placeholder default) }
-  let oldX : Expr :=
-    .app default (.app default (.fn default q`TestFieldProj.old) (.type (.placeholder default)))
-      (.expr (.bvar default 0))
-  project oldX ["f"] tctx
-
 -- An out-of-range bound variable has no type. Parsed programs never produce one.
 /-- info: cannot determine the type of e; apply the accessor for keyId directly -/
 #guard_msgs in
@@ -299,6 +187,17 @@ Each `FieldProjectionError`, as reported to the user.
   let tctx := TypingContext.empty fieldProjPgm.globalContext
     |>.push { ident := "x", kind := .expr (globalType "Req") }
   project (.bvar default 5) ["keyId"] tctx
+
+-- In a dialect without `dotProjection`, the accessors of a datatype with two type
+-- parameters take their types from the arguments in the order written.
+/--
+info: Req..keyId(Two..fst(t)) : string
+Inner..b(Two..snd(t)) : int
+-/
+#guard_msgs in
+#eval do
+  project (global "t") ["fst", "keyId"]
+  project (global "t") ["snd", "b"]
 
 /-! ## Conflicting type arguments
 

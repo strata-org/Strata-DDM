@@ -137,6 +137,13 @@ def elabIdent (stx : Syntax) : String :=
 -----------------------------------------------------------------------
 -- Expression elaboration
 
+/-- The dotted name that `stx` spells when it is a name or a chain of projections from one. -/
+private partial def projChainName? (stx : Syntax) : Option String :=
+  match stx.getKind with
+  | `Init.exprIdent => some (elabIdent stx[0])
+  | `Init.exprProj => (projChainName? stx[0]).map (s!"{·}.{elabIdent stx[2]}")
+  | _ => none
+
 structure ElabContext where
   dialects : DialectMap
   openDialectSet : Std.HashSet DialectName
@@ -592,14 +599,15 @@ def elabArgIndex {α} {n}
 
 /--
 Parse TypeApp and TypeParen expressions to get Init.TypeExpr into head-format form.
+The arguments are pushed onto `args` last first; `flattenTypeApp` gives them as written.
 -/
-def flattenTypeApp (arg : Tree) (args : Array Tree) : Tree × Array Tree :=
+def flattenTypeAppRev (arg : Tree) (args : Array Tree) : Tree × Array Tree :=
   match arg with
   | .node (.ofOperationInfo info) children =>
     if case0 : info.op.name = q`Init.TypeApp ∧ children.size = 2 then
-      flattenTypeApp children[0] (args.push children[1])
+      flattenTypeAppRev children[0] (args.push children[1])
     else if case1 : info.op.name = q`Init.TypeParen ∧ children.size = 1 then
-      flattenTypeApp children[0] args
+      flattenTypeAppRev children[0] args
     else
       (arg, args)
   | _ =>
@@ -642,30 +650,49 @@ theorem Array_size2 [SizeOf α] {as : Array α} (szp : as.size = 2) :
 theorem Pair_size [SizeOf α] [SizeOf β] (a : α) (b : β): sizeOf (a, b) = 1 + sizeOf a + sizeOf b := by
   simp
 
-theorem flattenTypeApp_size (arg : Tree) (args : Array Tree) :
-  sizeOf (flattenTypeApp arg args) ≤ sizeOf arg + sizeOf args + 1 := by
+private theorem flattenTypeAppRev_size (arg : Tree) (args : Array Tree) :
+  sizeOf (flattenTypeAppRev arg args) ≤ sizeOf arg + sizeOf args + 1 := by
   match arg with
   | .node info children =>
     -- The simp and omega gets rid of all goals except operationInfo
-    cases info  <;> (simp [flattenTypeApp] ; try omega)
+    cases info  <;> (simp [flattenTypeAppRev] ; try omega)
     case ofOperationInfo info0 =>
       split
       case isTrue p =>
         have childrenP : sizeOf children[0] < sizeOf children := by decreasing_tactic
-        have childBound := flattenTypeApp_size children[0] (args.push children[1])
+        have childBound := flattenTypeAppRev_size children[0] (args.push children[1])
         simp at childBound
         simp [Array_size2 p.right]
         omega
       case isFalse p =>
         split
         case isTrue q =>
-          have childBound := flattenTypeApp_size children[0] args
+          have childBound := flattenTypeAppRev_size children[0] args
           simp [Array_size1 q.right]
           omega
         case isFalse q =>
           simp
           omega
   termination_by sizeOf arg
+
+/--
+Split a type application into its head and its arguments, in the order written,
+followed by `args`.
+-/
+def flattenTypeApp (arg : Tree) (args : Array Tree) : Tree × Array Tree :=
+  let p := flattenTypeAppRev arg args.reverse
+  (p.1, p.2.reverse)
+
+/-- `flattenTypeApp`'s result is at most one larger than its inputs together, so recursion
+over the head and arguments it returns terminates. -/
+theorem flattenTypeApp_size (arg : Tree) (args : Array Tree) :
+    sizeOf (flattenTypeApp arg args) ≤ sizeOf arg + sizeOf args + 1 := by
+  have p := flattenTypeAppRev_size arg args.reverse
+  simp only [flattenTypeApp]
+  generalize flattenTypeAppRev arg args.reverse = x at p ⊢
+  obtain ⟨h, r⟩ := x
+  simp only [Pair_size, Array.sizeOf_reverse] at p ⊢
+  omega
 
 def logInternalError {m} [ElabClass m] (loc : SourceRange) (msg : String) : m Unit :=
   logError loc msg
@@ -1838,7 +1865,7 @@ partial def catElaborator (c : SyntaxCat) : TypingContext → Syntax → ElabM T
   match c.name with
   | q`Init.Expr =>
     elabExpr
-  | q`Init.Ident =>
+  | q`Init.Ident | q`Init.ProjFieldName =>
     fun tctx stx => do
       let some loc := mkSourceRange? stx
         | panic! "ident missing source location"
@@ -1990,6 +2017,32 @@ partial def elabExpr (tctx : TypingContext) (stx : Syntax) : ElabM Tree := do
           return default
       let info : ExprInfo := { toElabInfo := einfo, expr := .fvar loc idx }
       return .node (.ofExprInfo info) #[]
+  | `Init.exprProj => do
+    let some loc := mkSourceRange? stx
+      | panic! "exprProj missing source location"
+    let some fieldLoc := mkSourceRange? stx[2]
+      | panic! "exprProj field missing source location"
+    let field := elabIdent stx[2]
+    if let some x := projChainName? stx[0] then
+      let name := s!"{x}.{field}"
+      let text := String.Pos.Raw.extract (←read).inputContext.inputString loc.start loc.stop
+      if text == name && (tctx.lookupVar name).isSome then
+        logError loc <| s!"{name} is ambiguous, as it is also a name in scope; "
+          ++ s!"write |{name}| for the name or ({x}).{field} for the projection"
+        return default
+    let (eTree, true) ← runChecked <| elabExpr tctx stx[0]
+      | return default
+    let .ofExprInfo eInfo := eTree.info
+      | return default
+    match resolveFieldProjection (←read).dialects tctx eInfo.expr field loc fieldLoc with
+    | .ok (e, _) =>
+      let info : ExprInfo := { loc, inputCtx := tctx, expr := e }
+      return .node (.ofExprInfo info) #[eTree]
+    | .error err =>
+      let ictx := (←read).inputContext
+      let exprText := String.Pos.Raw.extract ictx.inputString eInfo.loc.start eInfo.loc.stop
+      logErrorMF fieldLoc (err.format tctx exprText field) (globalContext? := some tctx.globalContext)
+      return default
   | `Init.exprApp => do
     let some loc := mkSourceRange? stx
       | panic! "exprApp missing source location"
@@ -2106,6 +2159,7 @@ partial def elabCommand (leanEnv : Lean.Environment) : DeclM (Option Tree) := do
           (←read).stopPos
           q`Init.Command
           (memoCategories := some (←get).memoCategories)
+          (lexOptions := (←read).lexOptions)
   if leanParserState.hasError then
     for (pos, stk, err) in leanParserState.allErrors do
       logErrorMessage <| Lean.mkErrorMessage inputContext pos stk err

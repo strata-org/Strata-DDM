@@ -26,6 +26,8 @@ something usable:
 - **Lean** (`Integration/Lean/`) — the `#strata_gen <Dialect>` command
   (`Gen.lean`) generates a specialized Lean AST for a loaded dialect, *plus*
   `ofAst`/`toAst` conversions to and from the generic AST (`OfAstM.lean`).
+  Options in `GenOptions.lean` add more per category `T`:
+  `StrataDDM.gen.eraseAnn` adds `T.mapAnn` and `T.erase`.
   `#load_dialect "<path>"` loads a dialect from a `.dialect.st` file at compile
   time. These are the macros test files and downstream packages use.
 

@@ -925,6 +925,11 @@ def elabSetOptionCommand : DialectElab := fun tree => do
     | "on" => modifyDialect fun d => { d with typecheck := true }
     | "off" => modifyDialect fun d => { d with typecheck := false }
     | _ => logError valueInfo.loc s!"Expected 'on' or 'off' for option 'typecheck'."
+  | "dotProjection" =>
+    match valueInfo.val with
+    | "on" => modifyDialect fun d => { d with dotProjection := true }
+    | "off" => modifyDialect fun d => { d with dotProjection := false }
+    | _ => logError valueInfo.loc s!"Expected 'on' or 'off' for option 'dotProjection'."
   | _ => logError nameInfo.loc s!"Unknown option '{nameInfo.val}'."
 
 def dialectElabs : Std.HashMap QualifiedIdent DialectElab :=
